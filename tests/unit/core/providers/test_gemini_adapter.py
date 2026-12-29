@@ -48,7 +48,7 @@ def test_parse_response_text_and_tool_calls() -> None:
     assert len(tools) == 1
     assert isinstance(tools[0], ToolCallRequest)
     assert tools[0].tool_name == "fn"
-    assert tools[0].call_id == "gemini_fc_1"
+    assert tools[0].call_id.startswith("gemini_fc_1_")
     assert usage is not None
     assert usage.prompt_tokens == 10
     assert usage.output_tokens == 5
@@ -79,8 +79,8 @@ def test_format_contents_coalesces_tool_messages() -> None:
         messages=[
             Message(role="system", content="sys"),
             Message(role="user", content="hi"),
-            Message(role="assistant", content="", tool_calls_canonical=[{"tool_name": "t", "arguments_json": '{"a": 1}', "call_id": "gemini_fc_0"}]),
-            Message(role="tool", tool_call_id="gemini_fc_0", name="t", content='{"ok": true}'),
+            Message(role="assistant", content="", tool_calls_canonical=[{"tool_name": "t", "arguments_json": '{"a": 1}', "call_id": "gemini_fc_0_a1"}]),
+            Message(role="tool", tool_call_id="gemini_fc_0_a1", name="t", content='{"ok": true}'),
         ],
         request_context=None,
     )
@@ -146,13 +146,13 @@ def test_format_contents_sorts_tool_results_by_synthetic_gemini_call_index() -> 
                 role="assistant",
                 content="",
                 tool_calls_canonical=[
-                    {"tool_name": "t", "arguments_json": '{"i": 0}', "arguments": {"i": 0}, "call_id": "gemini_fc_0"},
-                    {"tool_name": "t", "arguments_json": '{"i": 1}', "arguments": {"i": 1}, "call_id": "gemini_fc_1"},
+                    {"tool_name": "t", "arguments_json": '{"i": 0}', "arguments": {"i": 0}, "call_id": "gemini_fc_0_a1"},
+                    {"tool_name": "t", "arguments_json": '{"i": 1}', "arguments": {"i": 1}, "call_id": "gemini_fc_1_a1"},
                 ],
             ),
             # Deliberately out-of-order tool messages
-            Message(role="tool", tool_call_id="gemini_fc_1", name="t", content='{"order": 1}'),
-            Message(role="tool", tool_call_id="gemini_fc_0", name="t", content='{"order": 0}'),
+            Message(role="tool", tool_call_id="gemini_fc_1_a1", name="t", content='{"order": 1}'),
+            Message(role="tool", tool_call_id="gemini_fc_0_a1", name="t", content='{"order": 0}'),
         ],
         request_context=None,
     )
@@ -231,10 +231,10 @@ def test_format_contents_replays_thought_signature_on_function_call_part() -> No
                 role="assistant",
                 content="",
                 tool_calls_canonical=[
-                    {"tool_name": "t", "arguments_json": '{"a": 1}', "arguments": {"a": 1}, "call_id": "gemini_fc_0", "thought_signature": sig_str}
+                    {"tool_name": "t", "arguments_json": '{"a": 1}', "arguments": {"a": 1}, "call_id": "gemini_fc_0_a1", "thought_signature": sig_str}
                 ],
             ),
-            Message(role="tool", tool_call_id="gemini_fc_0", name="t", content='{"ok": true}'),
+            Message(role="tool", tool_call_id="gemini_fc_0_a1", name="t", content='{"ok": true}'),
         ],
         request_context=None,
     )
@@ -253,10 +253,10 @@ def test_format_contents_tolerates_invalid_thought_signature() -> None:
                 role="assistant",
                 content="",
                 tool_calls_canonical=[
-                    {"tool_name": "t", "arguments_json": "{}", "arguments": {}, "call_id": "gemini_fc_0", "thought_signature": "!!!not-base64!!!"}
+                    {"tool_name": "t", "arguments_json": "{}", "arguments": {}, "call_id": "gemini_fc_0_a1", "thought_signature": "!!!not-base64!!!"}
                 ],
             ),
-            Message(role="tool", tool_call_id="gemini_fc_0", name="t", content='{"ok": true}'),
+            Message(role="tool", tool_call_id="gemini_fc_0_a1", name="t", content='{"ok": true}'),
         ],
         request_context=None,
     )
@@ -277,3 +277,10 @@ def test_format_contents_tolerates_invalid_thought_signature() -> None:
 )
 def test_gemini_thinking_level(model: str, settings: dict, level: str | None) -> None:
     assert _thinking_level(settings, model) == level
+
+
+def test_two_replies_never_use_the_same_call_id() -> None:
+    raw = {"candidates": [{"content": {"role": "model", "parts": [
+        {"function_call": {"name": "fn", "args": {"x": n}}} for n in range(3)]}, "finish_reason": "STOP"}]}
+    ids = [call.call_id for _ in range(2) for call in _parse_response(raw)[1]]
+    assert len(set(ids)) == 6

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-08-24
+Last Modified: 2026-12-24
 
 Description:
     Provider-aware rendering of canonical TranscriptItem sequences into Message lists
@@ -29,6 +29,8 @@ Usage:
 Notes:
     - Replay output is canonical: ``Message.tool_calls_canonical`` holds
       ``ToolCallRequest`` values.
+    - A tool message whose result has a saved copy carries its artifact id in
+      ``metadata[TOOL_ARTIFACT_KEY]``.
     - Fail-closed: unknown items are skipped.
 """
 
@@ -37,7 +39,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
-from ..types import Message, ToolCallRequest, ToolCallResult, TranscriptItem
+from ..types import TOOL_ARTIFACT_KEY, Message, ToolCallRequest, ToolCallResult, TranscriptItem
 
 
 def _tool_result_content(output: Any) -> str:
@@ -49,6 +51,12 @@ def _tool_result_content(output: Any) -> str:
         return json.dumps(output, ensure_ascii=False, default=str)
     except Exception:
         return str(output)
+
+
+def _saved_result_metadata(output: Any) -> Dict[str, Any]:
+    """The tool message's mark that its result has a saved copy; the agent loop offers the read tool for one."""
+    artifact_id = output.get("artifact_id") if isinstance(output, dict) else None
+    return {TOOL_ARTIFACT_KEY: artifact_id} if artifact_id else {}
 
 
 def render_transcript_items_to_messages(
@@ -127,6 +135,7 @@ def render_transcript_items_to_messages(
                     content=_tool_result_content(it.output),
                     tool_call_id=it.call_id,
                     name=it.tool_name,
+                    metadata=_saved_result_metadata(it.output),
                 )
             )
             continue

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-23
+Last Modified: 2026-12-25
 
 Description:
     The worker renews nothing: it keeps the hold the seat took with the
@@ -108,7 +108,7 @@ def test_the_link_exchange_hands_a_kept_workspaces_hold_to_delivered(monkeypatch
     monkeypatch.setattr(refresh, "delivered", lambda link, header, answer: seen.append((header, answer)))
     monkeypatch.setattr(client, "get_workspace_seat_broker", lambda: SimpleNamespace(resolve=lambda **kw: LINK))
     monkeypatch.setattr(client, "note_usage", lambda *a, **kw: None)
-    monkeypatch.setattr(client, "_exchange", lambda link, header, files, *, timeout_s, on_output=None:
+    monkeypatch.setattr(client, "_exchange", lambda link, header, files, *, timeout_s, on_output=None, until=None:
                         (answers.pop(0), []))
     client._linked_exchange({}, {"type": "exec", "intercepts": {"hold": "h1"}}, (), timeout_s=5)
     client._linked_exchange({}, {"type": "read"}, (), timeout_s=5)

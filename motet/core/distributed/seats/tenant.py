@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-26
 
 Description:
     Scale-from-zero seat orchestration for a provisioned tenant compute
@@ -3108,12 +3108,36 @@ def _drain_report(event: str, seat_id: str, tid: str, method: str, answer: Dict[
     return out
 
 
+def seat_commands(tenant_id: str, seat_id: str) -> int:
+    """How many commands run on ``seat_id`` now (its roster row's live count); 0 for a seat with no row."""
+    from motet.core.distributed.worker_readiness import get_readiness_service
+
+    return max(0, int(get_readiness_service().get_worker_active_commands(seat_id, normalize_tenant_id(tenant_id))))
+
+
+def leave_routing_for_roll(tenant_id: str, worker_id: str) -> int:
+    """Take a worker the roll replaces out of routing, if it is still in it; how many commands it still runs.
+
+    The seat keeps running and reading its stream, so what it runs goes on;
+    nothing new is routed to it. Asked again on every pass of the wait: a
+    heartbeat that read the row before the change can put the old state back.
+    """
+    from motet.core.distributed.worker_readiness import WorkerState, get_readiness_service
+
+    tid = normalize_tenant_id(tenant_id)
+    row = get_readiness_service().get_worker_info(worker_id, tid)
+    if row is not None and _state_value(row) != WorkerState.TERMINATING.value:
+        with _TenantSeatLock(tid, wait_seconds=_ROLL_LOCK_WAIT_S, ttl_seconds=_LINKED_SEAT_LOCK_TTL_S):
+            _leave_routing(tid, [worker_id], "seat_roll")
+    return seat_commands(tid, worker_id)
+
+
 def drain_worker_seat(tenant_id: str, worker_id: str) -> Dict[str, Any]:
-    """Take one worker seat out of service without cutting its work, its record with it.
+    """Take one worker seat out of service, its record with it; the roll first waits for its commands.
 
     Routing skips it first (it keeps reading its stream until it stops);
-    the hibernate then drains it: the guest stops reading, finishes its
-    in-flight commands within ``MOTET_FC_DRAIN_TIMEOUT`` and fails and
+    the hibernate then drains it: the guest stops reading, finishes the
+    commands it still runs within ``MOTET_FC_DRAIN_TIMEOUT`` and fails and
     acknowledges the rest. Its snapshot is from the build it ran, older
     than the host's, so no wake restores it; its record goes. A drain that
     fails puts the seat back into routing.

@@ -1496,7 +1496,7 @@ wheels = [
 
 [[package]]
 name = "motet"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
@@ -2404,7 +2404,7 @@ worker = [
 
 [[package]]
 name = "motet-device"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "motet-device" }
 dependencies = [
     { name = "motet-sdk", extra = ["cli", "link", "shell"], marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },
@@ -2424,12 +2424,12 @@ provides-extras = ["test"]
 
 [[package]]
 name = "motet-resp"
-version = "0.6.0"
+version = "0.7.0"
 source = { directory = "motet-resp" }
 
 [[package]]
 name = "motet-sdk"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "motet-sdk" }
 dependencies = [
     { name = "pydantic", marker = "sys_platform == 'darwin' or sys_platform == 'linux'" },

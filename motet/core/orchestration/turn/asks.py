@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     ``core.ask_agent`` can ask the agent of another of the person's
@@ -332,6 +332,18 @@ def answer_notice(title: str, conversation_id: str, answer: Answer) -> str:
                   f'conversation="{name}" conversation_id="{conversation_id}"', answer.status, answer.text)
 
 
+def answer_envelope(title: str, conversation_id: str, answer: Answer) -> Dict[str, Any]:
+    """``core.ask_agent``'s result for an answer, also one that came after the asking turn waited for an approval."""
+    from motet.core.tools.protocol import err, ok
+
+    if answer.status != "success":
+        envelope = err(answer.text, meta={"conversation_id": conversation_id})
+    else:
+        envelope = ok({"conversation_id": conversation_id, "title": title, "answer": answer.text})
+    envelope["text"] = answer_notice(title, conversation_id, answer)
+    return envelope
+
+
 def settle(motet: Any, raw: Any, *, resumed: bool = False) -> None:
     """Send an asked turn's outcome to whoever asked; nothing for a turn nobody asked for.
 
@@ -439,8 +451,9 @@ CALL_POLICY = _AskCallPolicy()
 
 
 __all__ = [
-    "ASKED_BY_KEY", "Answer", "AskHold", "CALL_POLICY", "MAX_ASK_DEPTH", "MENTIONS_KEY", "answer_notice",
-    "answer_of", "as_own_turn", "ask_arguments", "ask_command", "asked_agent_id", "asked_by", "checkpoint_context",
+    "ASKED_BY_KEY", "Answer", "AskHold", "CALL_POLICY", "MAX_ASK_DEPTH", "MENTIONS_KEY",
+    "answer_envelope", "answer_notice", "answer_of", "as_own_turn", "ask_arguments", "ask_command",
+    "asked_agent_id", "asked_by", "checkpoint_context",
     "conversation_row", "fail", "is_asked_turn", "is_own_sub_agent", "mention_list", "mention_words", "mentions_of",
     "path_refusal", "request_message", "resume_with", "settle", "with_mention_note", "without_mention_note",
 ]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-18
+Last Modified: 2026-12-28
 
 Description:
     Authentication security module for the Motet distributed framework.
@@ -1124,14 +1124,15 @@ def _scoped_principal(
 
 def _require_token_scope(request: Request, scope: str, token_ref: str) -> None:
     """403 when a service account's scope does not reach the route (a ``deploy`` token outside the deploy routes)."""
-    from .service_accounts import scope_allows
+    from .service_accounts import SCOPE_REACH, scope_allows
 
     path = request.url.path
-    if not scope_allows(scope, path):
-        logger.warning("service_account_scope_refused", token_ref=token_ref, scope=scope, path=path)
+    method = str(getattr(request, "method", "") or "GET")
+    if not scope_allows(scope, path, method):
+        logger.warning("service_account_scope_refused", token_ref=token_ref, scope=scope, path=path, method=method)
         raise HTTPException(
             status_code=403,
-            detail=f"This service account's scope is '{scope}': it can call only the deploy routes",
+            detail=f"This service account's scope is '{scope}': it can call only {SCOPE_REACH.get(scope, 'nothing')}",
         )
 
 

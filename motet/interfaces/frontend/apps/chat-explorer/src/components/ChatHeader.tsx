@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-23
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Top application header bar providing authentication controls and settings.
@@ -21,6 +21,9 @@
  *       Manage (the organization's admins), Motet Settings, Auth Settings, Logout.
  *     - Service Account / API Key menu: Motet Settings, Auth Settings, and Logout (clears SA/API key).
  *     - Unauthenticated: Motet Settings + Auth Settings icon buttons.
+ *     - Devices (``devices``, signed in): the device indicator the app
+ *       passes in (DeviceStatus), which shows whether one of the person's
+ *       own devices is connected and how to connect one.
  *     - Support button (signed in, a conversation open): opens Send to
  *       support, to share turns of this conversation with the
  *       organization's admins.
@@ -61,7 +64,7 @@
  *     - Every icon control has an accessible name; the account button's name
  *       starts with the visible identity ("Acme User · Acme, account menu").
  */
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Button, Dropdown, Flex, Layout, Modal, Select, Space, Switch, Tooltip, Typography } from "antd";
 import { ControlOutlined, CustomerServiceOutlined, LockOutlined, LogoutOutlined, MoonOutlined, SettingOutlined, SlidersOutlined, SunOutlined, UserOutlined } from "@ant-design/icons";
 import {
@@ -156,6 +159,8 @@ interface ChatHeaderProps {
   manageHref?: string | null;
   /** Opens Send to support; omitted, the Support button is hidden (signed out or no conversation). */
   onOpenSupport?: () => void;
+  /** The device indicator (DeviceStatus), shown to a signed-in person. */
+  devices?: ReactNode;
   /** A narrow window: tighter padding and spacing (labels and logo go by CSS) */
   narrow?: boolean;
 }
@@ -203,6 +208,7 @@ export function ChatHeader({
   onOpenLockbox,
   manageHref,
   onOpenSupport,
+  devices,
   availableAgents,
   selectedAgentId,
   onSelectAgentId,
@@ -343,6 +349,7 @@ export function ChatHeader({
               onChange={(v) => onSelectAgentId(String(v || ""))}
             />
           </Flex>
+          {devices ?? null}
           {onOpenSupport ? (
             <Tooltip title="Send to support: share this conversation with your organization's admins">
               <Button type="text" icon={<CustomerServiceOutlined />} onClick={onOpenSupport} aria-label="Send to support" />

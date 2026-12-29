@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-26
 
 Description:
     The guest side of a ``valkey`` seat. The seat runs valkey-server from
@@ -23,6 +23,11 @@ Description:
     memory file and the next wake resumes Valkey where it was; a wake from
     the golden (a new tenant, a memory file past its TTL, another class)
     starts Valkey cold on the volume, which reloads the AOF.
+
+    A quiesce syncs the guest's disks whether or not the server still runs:
+    what an exited one wrote reaches the volume. A guest whose hibernate
+    failed after its quiesce keeps serving, and quiesces again at the
+    host's next request (``entry._await_wake``).
 
     Each wake carries the tenant Valkey's password (``valkey_password``).
     A cold start writes it into the config file; a warm one that names
@@ -258,6 +263,8 @@ class TenantValkey:
     def quiesce(self) -> str:
         """Close every client and put the AOF on disk before the host snapshots the guest; the marker's suffix."""
         if not self.running():
+            # What an exited server wrote is still in the page cache, and the host keeps only the volume.
+            os.sync()
             return "processes=0"
         for kind in ("normal", "pubsub"):
             try:
@@ -295,8 +302,8 @@ def _run_valkey(ident: dict) -> int:
     import asyncio
 
     from motet.core.seat.entry import (
-        RESUME_URL, _apply_lifecycle_stamps, _apply_wall_clock, _arm_hibernate, _poll_json, _quiesce_summary,
-        drop_page_cache_for_snapshot,
+        RESUME_URL, _apply_lifecycle_stamps, _apply_wall_clock, _arm_hibernate, _await_wake, _poll_json,
+        _quiesce_summary, drop_page_cache_for_snapshot,
     )
     from motet.core.seat.roles import VALKEY
 
@@ -328,12 +335,17 @@ def _run_valkey(ident: dict) -> int:
              f"tenant_id={resume.get('tenant_id') or ''}")
         _mark(f"{VALKEY.serving_marker} port={PORT} volume={disk} valkey={state} ready_s={time.monotonic() - t0:.2f}")
         hibernate = asyncio.Event()
-        _arm_hibernate(hibernate, loop)
+        request = _arm_hibernate(hibernate, loop, sync_first=VALKEY.has_volume)
         loop.run_until_complete(hibernate.wait())
-        suffix = server.quiesce()
-        drop_page_cache_for_snapshot()
-        _mark(" ".join(part for part in (VALKEY.quiesce_marker, suffix, _quiesce_summary()) if part), snapshot=True)
-        resume = _poll_json(RESUME_URL, label=waiting)
+
+        def _quiesce() -> None:
+            suffix = server.quiesce()
+            drop_page_cache_for_snapshot()
+            _mark(" ".join(part for part in (VALKEY.quiesce_marker, suffix, _quiesce_summary()) if part), snapshot=True)
+
+        _quiesce()
+        # Valkey runs on after a hibernate that failed: the host's next request closes its clients and syncs again.
+        resume = _await_wake(waiting, answered=request, quiesce_again=_quiesce)
         _log("RESUME_SEEN source=http role=valkey")
 
 

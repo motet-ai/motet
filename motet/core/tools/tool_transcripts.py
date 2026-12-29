@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-24
 
 Description:
     Defines the data models for Tool Invocations, which serve as the canonical
@@ -110,6 +110,18 @@ class ToolInvocation(BaseModel):
     error_summary: Optional[str] = None
     preview_observation: Optional[str] = None  # Short summary for debugging/UI
     artifact_id: Optional[str] = None  # Reference to full payload in ArtifactStore (ADR-0061)
+    result_whole: Optional[str] = Field(
+        default=None,
+        description="The whole result as text, when it is short enough for later turns' history to keep it.",
+    )
+    result_cut: bool = Field(
+        default=False,
+        description="True when later turns' history keeps only a preview of the result.",
+    )
+    sub_agent_ids: Optional[List[str]] = Field(
+        default=None,
+        description="The conversations of the sub-agents the call started, when later turns' history cuts the result.",
+    )
     # ADR-0113: artifact-backed media (e.g. generated images) the tool produced, as
     # serialized MediaPart dicts (each with its own artifact_id). Distinct from
     # ``artifact_id`` above, which references the tool's raw JSON result. Captured so

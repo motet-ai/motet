@@ -316,9 +316,12 @@ worker count is set by hand and does not follow load (G424).
 not measured (G387); until then only the 100-tenant point is gated.
 
 Planning figures from the same runs: an awake tenant's seats hold about
-0.4 GiB and 0.08 cores under this load, so a host runs out of seat slots
-(two per awake tenant, 255 a host) before memory or processors: about 100
-awake tenants a host with one worker each, fewer with MCP server seats or
-workspaces. The Valkey gateway holds about 28 open files per awake tenant
+0.4 GiB and 0.08 cores under this load, two seat slots each. A host has
+1023 seat slots (`MOTET_FC_HOST_MAX_SLOT`, less the golden slots), so on a
+125 GiB, 48-core host memory runs out first, at about 280 awake tenants
+with one worker each, fewer with MCP server seats or workspaces. Measured:
+50 awake tenants a host with no refusal. **Not built:** a run with more
+than 127 awake tenants on one host, so a host's cost per seat past about
+250 seats is not known (G365). The Valkey gateway holds about 28 open files per awake tenant
 on its host.
 

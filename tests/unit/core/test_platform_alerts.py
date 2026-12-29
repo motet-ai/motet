@@ -5,13 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-25
 
 Description:
     The alerts service mails an alarm counter that rose (one message per
     alarm, its labels listed; nothing for counts it found at its first
-    pass), a platform line that is not ``ok`` or has fewer members live
-    than the stack runs, and a platform Valkey that does not answer, which
+    pass), a platform line that is not ``ok``, fewer members live than the
+    stack runs for two minutes (a deploy replaces them one at a time and
+    mails nothing), and a platform Valkey that does not answer, which
     keeps every other condition open.
 
 Dependencies:
@@ -52,6 +53,13 @@ def _member(redis: MemoryRedis, name: str, *, age: float = 1.0, **row: Any) -> N
     redis.hset(MEMBERS_KEY, name, json.dumps({"updated_at": time.time() - age, **row}))
 
 
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> List[float]:
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    return now
+
+
 def _pass(book: AlertBook, redis: Any, members: int = 2) -> int:
     return platform_alerts.run_pass(book, SETTINGS, source="stack", members=members, client=redis)
 
@@ -77,20 +85,41 @@ def test_an_alarm_that_rose_is_one_message_listing_its_labels(tmp_path: Path, ma
     assert mails == []  # no new rise, not yet quiet for 10 minutes
 
 
-def test_the_platform_line_and_its_members(tmp_path: Path, mails: List[Tuple[str, str]]) -> None:
+def test_the_platform_line_and_its_members(tmp_path: Path, mails: List[Tuple[str, str]], clock: List[float]) -> None:
     redis = MemoryRedis()
     _member(redis, "platform_a", commands_ok=False, missing_commands=["core.ensure_tenant_seat"])
-    book = AlertBook(tmp_path / "state.json")
-    _pass(book, redis)
-    assert sorted(subject for subject, _ in mails) == [
-        "[stack] opened: 1 of 2 platform members live",
+    _pass(AlertBook(tmp_path / "state.json"), redis)
+    assert [subject for subject, _ in mails] == [
         "[stack] opened: platform degraded; freshest heartbeat 1.0 s old; missing commands core.ensure_tenant_seat",
     ]
+    mails.clear()
+    for _ in range(4):  # a restart of the alerts service on each pass: what it saw is on its volume
+        assert mails == []
+        clock[0] += 30
+        _member(redis, "platform_a", commands_ok=False, missing_commands=["core.ensure_tenant_seat"])
+        book = AlertBook(tmp_path / "state.json")
+        _pass(book, redis)
+    assert [subject for subject, _ in mails] == ["[stack] opened: 1 of 2 platform members live"]
     mails.clear()
     redis.delete(MEMBERS_KEY)
     _pass(book, redis)
     # down: the health condition stays open (mailed already), the member count is not checked while down
     assert mails == [] and "platform_members" in book.conditions
+
+
+def test_a_deploy_that_replaces_the_members_in_turn_mails_nothing(
+    tmp_path: Path, mails: List[Tuple[str, str]], clock: List[float]
+) -> None:
+    redis = MemoryRedis()
+    book = AlertBook(tmp_path / "state.json")
+    live = [("platform_a", "platform_b"), ("platform_b",), ("platform_a",), ("platform_a",), ("platform_a", "platform_b")]
+    for members in [*live, *live]:  # two deploys: the second counts from its own first short pass
+        redis.delete(MEMBERS_KEY)
+        for name in members:
+            _member(redis, name)
+        _pass(book, redis)
+        clock[0] += 30
+    assert mails == [] and platform_alerts.MEMBERS not in book.conditions
 
 
 def test_a_silent_valkey_is_mailed_and_holds_the_rest(tmp_path: Path, mails: List[Tuple[str, str]]) -> None:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-20
+Last Modified: 2026-12-26
 
 Description:
     The release side of the tenant idle policy: a tenant is quiet when no
@@ -671,6 +671,30 @@ def test_a_tenant_whose_every_seat_lost_its_row_is_terminated_with_no_snapshot(m
     workers = ti.release_tenant("acme", reason="test")["workers"]
     assert workers["hibernated"] is None and workers["discarded"] == ["core_a", "core_b"]
     assert not any(step == "hibernate_worker" for step, _ in backend.log)
+
+
+@pytest.mark.parametrize("running", [None, {"core_new", "core_old"}])
+def test_a_leaving_workers_commands_are_the_tenants(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry,
+                                                    running: Optional[set]) -> None:
+    """dev-ovh 2026-12-26: the roll asked without the host's list, a leaving worker's command was not counted, and
+    the workspace it ran in was stopped under it. Counted once when the host's list names the seat too."""
+    _wire(monkeypatch, backend=_Backend(running=running), domains=[], infos=[
+        _Info("core_new", "acme"), _Info("core_old", "acme", active=2, state=WorkerState.TERMINATING)])
+    _running_record(registry, "core_new")
+    _running_record(registry, "core_old")
+    activity = ti.tenant_activity("acme", running=running, registry=registry)
+    assert activity["active_commands"] == 2 and activity["seats"] == ["core_new"]
+
+    from motet.core.distributed.seats.roll import _quiet
+
+    assert _quiet("acme", registry) is False
+
+
+def test_a_leaving_worker_the_host_no_longer_runs_counts_for_nothing(monkeypatch: pytest.MonkeyPatch,
+                                                                     registry: SeatRegistry) -> None:
+    _wire(monkeypatch, backend=_Backend(running=set()), domains=[], infos=[
+        _Info("core_old", "acme", active=2, state=WorkerState.TERMINATING)])
+    assert ti.tenant_activity("acme", running=set(), registry=registry)["active_commands"] == 0
 
 
 def test_unlisted_seats_need_the_host_to_run_them(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:

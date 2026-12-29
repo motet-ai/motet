@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-25
 
 Description:
     The fleet is one backend over one Firecracker backend per host row: an
@@ -19,7 +19,8 @@ Description:
     placement needs that fails raises ``SeatPlacementUnavailable`` and sends
     no start; a start reads the seat's record and a workspace's owner once.
     An MCP server seat has no owner: it is placed by its own snapshot, else
-    by load, and its link is handed on as its host answered it. A fenced
+    by load, and its link is handed on as its host answered it. A workspace
+    is offered its own saved memory and no other workspace's. A fenced
     host's workspace or tenant Valkey with no record keeps its volume for
     its next wake; one whose replacement runs elsewhere is a fork, stopped
     without a hold or a push.
@@ -683,6 +684,40 @@ def test_a_workspace_spills_to_another_host_only_when_both_route_links_and_its_o
     # Only one side routes: the spill is refused again.
     registry.record_observation("fc-host-2", {"running_seat_ids": [], "links": {"routable": False}})
     assert start("workspace_4")["note"] == "no_capacity"
+
+
+def _workspace_start(key: str) -> SeatStart:
+    return SeatStart(role="workspace", seat_id=f"workspace_{key}", tenant_id="acme",
+                     options={"image_stack": "py", "volume_id": f"ws-acme-{key}", "workspace_key": key, "owner_seat_id": "core_w1"})
+
+
+@pytest.mark.parametrize("asleep_on", ["fc-host-1", "fc-host-2"])
+@pytest.mark.parametrize("in_bucket", [False, True])
+def test_a_workspace_is_offered_its_own_saved_memory_and_never_another_workspaces(
+    monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry, asleep_on: str, in_bucket: bool,
+) -> None:
+    """One workspace sleeps with its memory kept. Another starts on its owner's host with no version to look for;
+    the sleeping one wakes from its own."""
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    registry.record_start("core_w1", role="worker", tenant_id="acme", host_id="fc-host-1")
+    for host_id in hosts:
+        registry.record_observation(host_id, {"running_seat_ids": [], "links": {"routable": True}})
+    version = "workspace-ws-acme-asleep-1726400000"
+    registry.record_start("workspace_asleep", role="workspace", tenant_id="acme", host_id=asleep_on, owner="core_w1",
+                          instance_key="asleep", fields={"volume_id": "ws-acme-asleep"})
+    registry.record_release("workspace_asleep", "hibernated", snapshot_id=version)
+    if in_bucket:
+        registry.mark_snapshots_pushed(asleep_on, [version])
+
+    assert fleet.start_seat(_workspace_start("new"))["host"] == "fc-host-1"  # its owner's host, not the sleeper's
+    name, args, options = hosts["fc-host-1"].calls[-1]
+    assert (name, args) == ("start_workspace_seat", ("workspace_new",)) and "snapshot_hint" not in options
+
+    assert fleet.start_seat(_workspace_start("asleep"))["host"] == asleep_on
+    name, args, options = hosts[asleep_on].calls[-1]
+    assert (name, args) == ("start_workspace_seat", ("workspace_asleep",)) and options["snapshot_hint"] == version
 
 
 def test_an_mcp_server_seat_spills_by_load_and_its_link_is_handed_on_as_answered(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:

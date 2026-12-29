@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-20
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Manage's navigation as data, kept apart from React so it is
@@ -214,6 +214,7 @@ export const NAV_GROUPS: NavGroup[] = [
         pages: [
           { path: "/organization", label: "Projects", need: "tenant" },
           { path: "/organization/people", label: "People", need: "tenant" },
+          { path: "/organization/app-sign-ins", label: "App sign-ins", need: "tenant" },
           { path: "/organization/settings", label: "Settings", need: "tenant" },
         ],
       },

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-24
 
 Description:
     A linked seat role is one an owner dials into: the owner holds the
@@ -28,12 +28,12 @@ Description:
       ignores the key and presents any certificate fails as well
       (``open_owner_link``). The key is not the secret itself but derived
       from it (``psk_key``: HKDF-SHA256 with the link's label);
-    - one owner at a time. A role that holds its link for one request
-      (``queue_owners``, the workspace seat) admits the next connection
-      when the current one closes, in arrival order, sending the waiting
-      owner ``{"type": "waiting"}`` every ``LINK_WAIT_NOTICE_S`` so its read
-      does not time out. Any other role answers a second connection
-      ``busy``;
+    - one owner at a time, unless the role takes its own turns
+      (``queue_owners``, the workspace seat): it then holds every proven
+      connection and decides what each request waits for (``await_turn``,
+      which serves waiters of one lock in arrival order and sends each
+      ``{"type": "waiting"}`` every ``LINK_WAIT_NOTICE_S`` so its read does
+      not time out). Any other role answers a second connection ``busy``;
     - the first header line within ``MAX_HEADER_BYTES`` (``bad header``
       otherwise);
     - one listening socket for the seat's whole run: bound at the first
@@ -264,7 +264,8 @@ class LinkServer:
 
     # Logged when a connection's proof fails (with ``mode=handshake`` and the reason).
     refusal_label = "LINK_REFUSED"
-    # True: a second owner waits for the link instead of being answered ``busy``.
+    # True: a second owner is taken too instead of being answered ``busy``; the role decides what each request
+    # waits for (``await_turn``).
     queue_owners = False
     # True: the role never listens without this life's secret (the Firecracker workspace seat).
     require_secret = False
@@ -274,7 +275,6 @@ class LinkServer:
         self.log = log
         self.server: Optional[asyncio.AbstractServer] = None
         self.link: Optional[asyncio.StreamWriter] = None
-        self._slot = asyncio.Lock()
         self._waiting: Set[asyncio.StreamWriter] = set()
         # Every connection ``serve`` holds, from its accept to its end, and the ones still in their handshake.
         self._conns: Set[asyncio.StreamWriter] = set()
@@ -350,7 +350,7 @@ class LinkServer:
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """One owner connection: the proof, the slot and the header, then the role's ``dispatch``.
 
-        A queue role takes the slot later, in ``dispatch`` (``take_turn``),
+        A queue role takes its turns later, in ``dispatch`` (``await_turn``),
         so a waiting owner has already sent its request. A connection is
         dispatched only while the seat admits: one accepted, or proven,
         after a quiesce began is dropped.
@@ -397,24 +397,40 @@ class LinkServer:
             self._waiting.discard(writer)
             if self.link is writer:
                 self.link = None
-                if self.queue_owners:
-                    self._slot.release()
             writer.close()
             self.on_unlinked()
 
-    async def take_turn(self, writer: asyncio.StreamWriter) -> bool:
-        """(A queue role) Hold the link once the requests before this one end; False when the owner went.
+    def running(self, writer: asyncio.StreamWriter) -> None:
+        """(A queue role) The request has its turns and runs: a quiesce no longer drops it with the waiting ones
+        (``stop_admitting``), only with the links (``close_link``)."""
+        self._waiting.discard(writer)
 
-        Owners are admitted in arrival order. While one waits it is sent
-        ``{"type": "waiting"}`` every ``LINK_WAIT_NOTICE_S``, so its read
-        does not time out; a notice that cannot be sent means the owner
-        went. The slot is released when the connection ends.
+    async def await_turn(
+        self, writer: Optional[asyncio.StreamWriter], lock: asyncio.Lock, *, until: Optional[float] = None,
+    ) -> str:
+        """(A queue role) Acquire ``lock`` for a connection's request: ``held``, ``late`` or ``gone``.
+
+        ``held``: the caller holds it and releases it. ``late``: ``until``
+        (the loop's clock) passed first. ``gone``: the owner went, or the
+        seat stopped admitting. Waiters are served in arrival order. While one
+        waits its owner is sent ``{"type": "waiting"}`` every
+        ``LINK_WAIT_NOTICE_S``, so its read does not time out; a notice that
+        cannot be sent means the owner went. ``writer`` None is a caller with
+        no owner to tell.
         """
-        acquire = asyncio.ensure_future(self._slot.acquire())
+        loop = asyncio.get_running_loop()
+        acquire = asyncio.ensure_future(lock.acquire())
+        outcome = "gone"
         while True:
-            done, _ = await asyncio.wait({acquire}, timeout=LINK_WAIT_NOTICE_S)
+            left = LINK_WAIT_NOTICE_S if until is None else min(LINK_WAIT_NOTICE_S, max(0.0, until - loop.time()))
+            done, _ = await asyncio.wait({acquire}, timeout=left)
             if done:
                 break
+            if until is not None and loop.time() >= until:
+                outcome = "late"
+                break
+            if writer is None:
+                continue
             try:
                 await answer(writer, {"type": "waiting"})
             except (ConnectionError, OSError):
@@ -424,15 +440,13 @@ class LinkServer:
             try:
                 await acquire
             except asyncio.CancelledError:
-                return False
-            self._slot.release()  # granted as the owner went
-            return False
-        if writer.is_closing() or not self.admitting:
-            self._slot.release()
-            return False
-        self._waiting.discard(writer)
-        self.link = writer
-        return True
+                return outcome
+            lock.release()  # granted as the wait ended
+            return outcome
+        if writer is not None and (writer.is_closing() or not self.admitting):
+            lock.release()
+            return "gone"
+        return "held"
 
     # --- lifecycle ---
 
@@ -460,8 +474,8 @@ class LinkServer:
         self.announce_serving()
 
     def stop_admitting(self) -> None:
-        """The first step of a quiesce: no connection is dispatched from here, and those not yet holding the link
-        (in their handshake, or waiting their turn) are dropped."""
+        """The first step of a quiesce: no connection is dispatched from here, and those not yet running (in their
+        handshake, or waiting their turn) are dropped."""
         self.admitting, self.paused = False, True
         for proving in list(self._proving):
             _cut_handshake(proving)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-26
 
 Description:
     Core type definitions for the Motet distributed framework.
@@ -138,6 +138,12 @@ class Message(BaseModel):
     )
 
 
+#: ``Message.metadata`` of a tool message: the artifact that holds the call's whole result.
+TOOL_ARTIFACT_KEY = "artifact_id"
+#: ``metadata`` key of a sub-agent run's own message as its turn stores it: a reply that called tools, or a
+#: tool's result as the model read it.
+RUN_STEP_KEY = "run_step"
+
 #: ``Message.metadata``: the message arrived while a turn was running (who sent it, its id, when the loop read it).
 INBOX_METADATA_KEY = "inbox"
 #: Who sent it: a person, the agent that started this sub-agent, Motet, with the result of work the loop started, or
@@ -164,6 +170,15 @@ def speaker(message: Any) -> str:
 def is_inbox_message(message: Any) -> bool:
     """True for a message that joined a running turn, as opposed to the one that started it."""
     return INBOX_METADATA_KEY in (getattr(message, "metadata", None) or {})
+
+
+def inbox_key(message: Any) -> Any:
+    """What tells one message that joined a turn from another: its id.
+
+    A reply the loop kept when it went on has no id: when the loop kept it, with its role and text.
+    """
+    about = (getattr(message, "metadata", None) or {}).get(INBOX_METADATA_KEY) or {}
+    return about.get("message_id") or (about.get("at"), message.role, message.content)
 
 
 class TextPart(BaseModel):
@@ -1104,10 +1119,12 @@ class MemoryScopeType(str, Enum):
 
 __all__ = [
     "INBOX_METADATA_KEY",
+    "TOOL_ARTIFACT_KEY",
     "SENDER_AGENT",
     "SENDER_PARENT",
     "SENDER_PERSON",
     "SENDER_RUNTIME",
+    "inbox_key",
     "is_from_agent",
     "is_inbox_message",
     "speaker",

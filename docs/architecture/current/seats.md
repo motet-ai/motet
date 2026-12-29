@@ -243,8 +243,12 @@ other markers are posted at once. At exit the process waits up to 5 s for
 the queue, so `FC_WORKER_FAIL` reaches the console.
 
 Payloads are served per slot by the host's identity server inside the
-seat's network namespace; `resume.json` is unlinked once the guest
-listens. A snapshot holds no established TCP socket and no secret.
+seat's network namespace. It answers `identity.json`, `resume.json` and
+`hibernate.json` by name and nothing else in the slot's directory, where the
+host keeps its own records (`seat.json` holds the link secret and marker
+key), since any process in the guest can ask it. An agent that adopts a
+running seat starts the slot's server again. `resume.json` is unlinked once
+the guest listens. A snapshot holds no established TCP socket and no secret.
 
 ## The one-shot wake (no host agent)
 
@@ -284,6 +288,20 @@ loader.
   volume and restores only with it, a golden pairs with any; `gc`
   keeps a volume a kept snapshot or a running seat holds and drops an
   unreferenced one after a day (`MOTET_FC_VOLUME_ORPHAN_GRACE_S`).
+- A hibernate, and a stop that keeps a volume, have the guest write its
+  disks before the VM is ended. Ending a VM is a kill: what the guest
+  holds only in its page cache is not on the volume. Both ask for the
+  quiesce first, whose sync puts it there; the stop waits for the quiesce
+  marker at most its `timeout_seconds` (30 s) and then goes on. The guest
+  of a volume role also syncs the moment it sees the request, before the
+  rest of the quiesce, so a quiesce that stalls still leaves on the volume
+  what was written before the host asked. What is written after that and
+  not yet synced is lost when the host gives up waiting. What the guest
+  had not written is lost too when its VM exits on its own, and when a
+  restarted agent ends a seat it cannot adopt, which it does not ask. A host
+  that shuts down, loses power or is lost asks no guest either
+  ([firecracker-host.md](./firecracker-host.md), What a host's own failure
+  keeps).
 - A warm snapshot of a role with no volume is disposable: a host drops
   one cut from another build than its current golden, at the start that
   passes it over or in its collector, with the bucket copy

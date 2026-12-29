@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-07
+Last Modified: 2026-12-26
 
 Description:
     ``motet_sdk.process.managed`` holds the parts a supervisor of processes
@@ -17,7 +17,8 @@ Description:
     start offset continues the count; a managed process's output reaches
     its ring, its input is a pipe (``python -i`` answers a write), input is
     refused without ``stdin`` and past the write cap, ``wait_output``
-    answers as soon as output comes, ``stop`` ends the whole group and
+    answers as soon as output comes, ``wait_ended`` only when the process
+    has ended or its time has passed, ``stop`` ends the whole group and
     ``on_exit`` is told; ``wait_ready`` on a port (IPv4 or IPv6-only localhost), on a text, and when the
     process exits or the time passes first.
 
@@ -147,6 +148,26 @@ def test_output_reaches_the_ring_and_an_exit_is_told(tmp_path: Path) -> None:
         assert sorted(ring.read(0, 100)[0].split()) == ["err", "out"]
         with pytest.raises(ValueError, match="without stdin"):
             await proc.write(b"x")
+
+    asyncio.run(scenario())
+
+
+def test_waiting_for_the_end_is_not_cut_short_by_output(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        ring = OutputRing(str(tmp_path / "p.log"))
+        proc = ManagedProcess("p", ring)
+        await proc.start(["sh", "-c", "echo one; sleep 0.4; echo two; sleep 0.4; echo three; exit 7"], env=ENV,
+                         cwd=str(tmp_path), stdin=False)
+        await proc.wait_output(0, 5)
+        assert proc.running  # the first line came: a read for output answers here
+        await proc.wait_ended(0.1)
+        assert proc.running  # its time passed first
+        await proc.wait_ended(10)
+        assert not proc.running and proc.exit_code == 7
+        assert ring.read(0, 100)[0].split() == ["one", "two", "three"]  # the last output is in before it answers
+        began = time.monotonic()
+        await proc.wait_ended(10)
+        assert time.monotonic() - began < 1  # an ended process is not waited for
 
     asyncio.run(scenario())
 

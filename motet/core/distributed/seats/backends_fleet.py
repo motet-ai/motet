@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-25
 
 Description:
     The lifecycle backend for Firecracker hosts: one ``FirecrackerSeatBackend``
@@ -54,7 +54,9 @@ Notes:
       host it slept on when it wakes on another. A host that rebooted lost
       the hand-offs its gateway knows sleeping Valkeys by: they are written
       again from the records (``_restore_hand_offs``).
-    - Placement: a seat with a snapshot restores where it is; a new seat
+    - Placement: a seat with a snapshot restores where it is, and only a
+      worker or a tenant Valkey is offered the tenant's newest version of its
+      role (every other seat its own, by its instance key); a new seat
       goes to the active host with the least work on its hibernate gate,
       then the fewest running seats plus tenant versions per vCPU (the
       wakes running and still to come), then the lowest committed ratio,
@@ -1145,7 +1147,9 @@ class FirecrackerSeatFleet:
             owner = str(start.option("owner_seat_id") or "")
             owner_host = self._owner_host(owner)
             result, host = self._start_placed(
-                self._candidates(start.seat_id, role=WORKSPACE.name, tenant_id=start.tenant_id, owner_seat_id=owner,
+                # Its own warm version only: the tenant's other workspaces are other workspaces, each with its own volume.
+                self._candidates(start.seat_id, role=WORKSPACE.name, tenant_id=start.tenant_id,
+                                 instance_key=str(start.option("workspace_key") or ""), owner_seat_id=owner,
                                  owner_host=owner_host), start,
             )
             return self._link_for_owner(start.seat_id, result, host, owner_host)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     Service Accounts API for the Motet distributed framework.
@@ -28,8 +28,10 @@ Notes:
     - Service accounts are stored in the catalog record (not in vault)
     - Each account has one scope: ``deploy`` (the default) reaches only the
       deploy routes and ``/api/v1/identity/me``; ``api`` reaches every route
-      its roles allow. A token lives ``expires_days`` (90 by default, 1 to
-      365)
+      its roles allow; ``cost`` only the cost reads and ``erase`` only the
+      route that deletes all of a person's data (an ``erase`` account must
+      carry ``tenant-admin``, 400 otherwise). A token lives
+      ``expires_days`` (90 by default, 1 to 365)
     - A token (``sa_*``) is returned once, by create. Listings, logs and
       the ``id`` field carry its reference (``sah_*``), which cannot
       authenticate; revoke accepts either.
@@ -133,11 +135,13 @@ class CreateServiceAccountRequest(BaseModel):
         ),
         json_schema_extra={"example": ["ci"]},
     )
-    scope: Literal["deploy", "api"] = Field(
+    scope: Literal["deploy", "api", "cost", "erase"] = Field(
         default="deploy",
         description=(
             "What the token reaches: deploy (only the deploy routes and identity/me, what `motet deploy` "
-            "needs; the default) or api (every route its roles allow, chat included)."
+            "needs; the default), api (every route its roles allow, chat included), cost (only the cost "
+            "reads, GET under /api/v1/cost) or erase (only POST /api/v1/privacy/people/{id}/delete-all; the "
+            "account needs the tenant-admin role, which that route requires, or the request is refused 400)."
         ),
         json_schema_extra={"example": "deploy"},
     )
@@ -198,7 +202,7 @@ class CreateServiceAccountResponse(BaseModel):
     tenant_id: Optional[str] = Field(None, description="Tenant ID", json_schema_extra={"example": "acme-corp"})
     project_id: Optional[str] = Field(None, description="The project inside the organization the account works in", json_schema_extra={"example": "default"})
     roles: List[str] = Field(..., description="Roles the account carries", json_schema_extra={"example": ["ci"]})
-    scope: str = Field(..., description="What the token reaches: deploy or api", json_schema_extra={"example": "deploy"})
+    scope: str = Field(..., description="What the token reaches: deploy, api, cost or erase", json_schema_extra={"example": "deploy"})
     created_at: str = Field(..., description="Creation timestamp", json_schema_extra={"example": "2025-11-24T10:00:00Z"})
     expires_at: str = Field(..., description="Expiration timestamp", json_schema_extra={"example": "2026-02-22T10:00:00Z"})
 
@@ -211,7 +215,7 @@ class ServiceAccountInfo(BaseModel):
     tenant_id: Optional[str] = Field(None, description="Tenant ID", json_schema_extra={"example": "acme-corp"})
     project_id: Optional[str] = Field(None, description="The project inside the organization the account works in", json_schema_extra={"example": "default"})
     roles: List[str] = Field(..., description="Roles the account carries", json_schema_extra={"example": ["ci"]})
-    scope: str = Field(..., description="What the token reaches: deploy or api", json_schema_extra={"example": "deploy"})
+    scope: str = Field(..., description="What the token reaches: deploy, api, cost or erase", json_schema_extra={"example": "deploy"})
     created_at: str = Field(..., description="Creation timestamp", json_schema_extra={"example": "2025-11-24T10:00:00Z"})
     expires_at: str = Field(..., description="Expiration timestamp", json_schema_extra={"example": "2026-02-22T10:00:00Z"})
     last_used_at: Optional[str] = Field(None, description="Last usage timestamp", json_schema_extra={"example": "2025-11-24T12:00:00Z"})
@@ -295,6 +299,13 @@ async def create_service_account(
     try:
         tenant_id = require_tenant_admin(principal, request.tenant_id)
         _require_grantable(principal, request.roles, tenant_id)
+        if request.scope == "erase" and "tenant-admin" not in request.roles:
+            # A scope narrows what the roles allow and grants nothing: without the role the token could call nothing.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="An erase account needs the tenant-admin role: deleting a person's data is an admin's act, "
+                       "and the scope limits the account to it",
+            )
         sa_manager = get_service_account_manager()
         project_id = require_project_access(principal, request.project_id, tenant_id=tenant_id)
         
@@ -322,9 +333,15 @@ async def create_service_account(
             agent_id=request.agent_id,
         )
         
-        # Retrieve the created token to get full metadata
-        token_meta = sa_manager.verify_service_account(token)
+        # Retrieve the created token to get full metadata. A create that cannot be read back is
+        # undone: the caller gets no token, so its row must not stay live in the record.
+        try:
+            token_meta = sa_manager.verify_service_account(token)
+        except Exception:
+            sa_manager.discard_created(token)
+            raise
         if not token_meta:
+            sa_manager.discard_created(token)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Failed to retrieve created service account"

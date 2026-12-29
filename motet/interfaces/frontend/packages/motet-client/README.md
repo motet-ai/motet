@@ -265,6 +265,8 @@ address only the conversation's owner opens: `conversationPreviews`,
   out what a choice shares before it is sent.
 - `getPrivacyNotice(access)`: what the organization's admins can see of the
   person's data, as sentences to show.
+- `listMyDevices(access)`: the person's own devices, each with whether it is
+  connected now and the device tools it offered the last time it was used.
 
 A person signed in through an organization's own identity provider is refused
 (`403`) by `shareFile` and the saved-workflow calls.

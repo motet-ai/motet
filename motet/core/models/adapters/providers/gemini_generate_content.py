@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-24
+Last Modified: 2026-12-25
 
 Description:
     Native Gemini adapter targeting the **generateContent** / **streamGenerateContent** API
@@ -14,8 +14,9 @@ Description:
     (systemInstruction, tools.functionDeclarations).
 
 Notes:
-    - Gemini has no native tool call IDs; we emit synthetic `gemini_fc_<part_index>` IDs
-      and require tool results to be ordered consistently.
+    - Gemini has no native tool call IDs; we emit synthetic `gemini_fc_<part_index>_<random>`
+      IDs, unique in a conversation (tool records and history find a call by its id), and
+      require tool results to be ordered consistently.
     - Consecutive canonical `role="tool"` messages are coalesced into one `user` turn
       with multiple `functionResponse` parts, sorted by synthetic call index.
     - Gemini 3+ thought signatures: each functionCall part carries a `thought_signature`
@@ -40,6 +41,7 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+from uuid import uuid4
 
 import structlog
 
@@ -78,7 +80,7 @@ from ..tool_call_codec import inbound_tool_call_request, tool_calls_from_message
 
 logger = structlog.get_logger(__name__)
 
-_GEMINI_FC_ID_RE = re.compile(r"^gemini_fc_(\d+)$")
+_GEMINI_FC_ID_RE = re.compile(r"^gemini_fc_(\d+)_[0-9a-f]+$")
 
 # Models that accept the ``minimal`` thinking level; the others start at ``low``.
 _MINIMAL_THINKING_MODELS = frozenset(
@@ -162,7 +164,7 @@ def _decode_thought_signature(sig: Any, *, call_id: str) -> Optional[bytes]:
 
 
 def _synthetic_call_id(part_index: int) -> str:
-    return f"gemini_fc_{part_index}"
+    return f"gemini_fc_{part_index}_{uuid4().hex[:12]}"
 
 
 def _call_id_sort_key(call_id: str) -> int:

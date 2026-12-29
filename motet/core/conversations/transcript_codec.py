@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-26
 
 Description:
     Utilities for serializing and deserializing canonical conversation transcripts for
@@ -25,6 +25,7 @@ Description:
 Dependencies:
     - motet.core.types: Message, ToolCallRequest, ToolCallResult, TranscriptItem
     - motet.core.tools.tool_transcripts: ToolInvocation, ToolInvocationStatus
+    - motet.core.tools.result_formatting: the note beside a result the history holds only a preview of
     - pydantic: model_dump / model_validate
 
 Usage:
@@ -37,6 +38,9 @@ Usage:
     items2 = deserialize_transcript_items(payload)
 
 Notes:
+    - A tool result is kept whole when it is short (``result``); a longer one
+      is its preview with a ``note`` that says it is cut and how to get the
+      rest (``artifact_id`` when a copy is saved).
     - Fail-closed: invalid items are skipped during deserialization.
     - This codec is provider-agnostic; provider-specific rendering happens in transcript_rendering.
 """
@@ -48,7 +52,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence
 import structlog
 from pydantic import ValidationError
 
-from ..types import INBOX_METADATA_KEY, Message, ToolCallRequest, ToolCallResult, TranscriptItem
+from ..types import (
+    INBOX_METADATA_KEY, Message, ToolCallRequest, ToolCallResult, TranscriptItem, inbox_key, is_inbox_message,
+)
+from ..tools.result_formatting import cut_result_note
 from ..tools.tool_transcripts import ToolInvocation, ToolInvocationStatus
 
 logger = structlog.get_logger(__name__)
@@ -125,6 +132,7 @@ def build_transcript_items_for_turn(
     pending_action: Optional[Dict[str, Any]] = None,
     assistant_metadata: Optional[Mapping[str, Any]] = None,
     joined: Sequence[Message] = (),
+    ran: Optional[Sequence[Message]] = None,
 ) -> List[TranscriptItem]:
     """
     Build the ordered list of TranscriptItems for one turn (messages + tool calls + assistant reply).
@@ -143,6 +151,9 @@ def build_transcript_items_for_turn(
     ``assistant_metadata`` is copied onto the same message's metadata first,
     for state the next turn reads from the latest root turn (the active
     skill ids).
+
+    ``ran`` are a loop's own replies that called tools and their results,
+    stored as they are by a caller that passes no invocations.
 
     ``joined`` are the messages people sent while the turn ran and the replies
     before the last one, in the order the loop had them. Each goes between the
@@ -182,11 +193,16 @@ def build_transcript_items_for_turn(
                 )
             )
             if inv.status == ToolInvocationStatus.SUCCESS:
-                tool_output: Dict[str, Any] = {
-                    "preview": inv.preview_observation,
-                    "artifact_id": inv.artifact_id,
-                    "provider": inv.provider,
-                }
+                tool_output: Dict[str, Any] = (
+                    {"result": inv.result_whole} if inv.result_whole is not None
+                    else {"preview": inv.preview_observation}
+                )
+                if inv.result_cut:
+                    tool_output["note"] = cut_result_note(inv.artifact_id)
+                if inv.sub_agent_ids:
+                    tool_output["sub_agent_conversation_ids"] = inv.sub_agent_ids
+                tool_output["artifact_id"] = inv.artifact_id
+                tool_output["provider"] = inv.provider
                 # ADR-0113: persist artifact-backed media (e.g. generated images) so the
                 # tool result references real artifacts on replay instead of a null id.
                 if inv.result_media:
@@ -202,14 +218,18 @@ def build_transcript_items_for_turn(
                     )
                 )
             else:
+                error_output: Dict[str, Any] = {
+                    "error": inv.result_whole or inv.error_summary or "Tool did not complete successfully.",
+                    "provider": inv.provider,
+                }
+                if inv.result_cut:
+                    error_output["note"] = cut_result_note(inv.artifact_id)
+                    error_output["artifact_id"] = inv.artifact_id
                 items.append(
                     ToolCallResult(
                         call_id=inv.tool_call_id,
                         tool_name=inv.tool_name,
-                        output={
-                            "error": inv.error_summary or "Tool did not complete successfully.",
-                            "provider": inv.provider,
-                        },
+                        output=error_output,
                         is_error=True,
                         error_type=inv.status.value if hasattr(inv.status, "value") else str(inv.status),
                         error_message=inv.error_summary,
@@ -218,6 +238,11 @@ def build_transcript_items_for_turn(
                     )
                 )
 
+    if ran:
+        # The run's messages hold the ones that joined it where the model read them.
+        items.extend(ran)
+        in_run = {inbox_key(m) for m in ran if is_inbox_message(m)}
+        placed = [m for m in placed if inbox_key(m) not in in_run]
     items.extend(placed)
     if assistant_response:
         stored_metadata: Dict[str, Any] = dict(assistant_metadata or {})

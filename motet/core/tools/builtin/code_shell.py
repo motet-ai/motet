@@ -5,10 +5,10 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-26
 
 Description:
-    Runs a shell command (``bash -lc``) in a workspace on the built-in
+    Runs a shell command (``bash -c``) in a workspace on the built-in
     ``code`` stack (Python with ``uv``, Node, git, jq, build tools,
     LibreOffice, Poppler, pandoc). ``workspace: conversation`` is the
     conversation's own workspace, whose ``/scratch`` stays for the
@@ -51,7 +51,14 @@ from motet.core.execution.workspace_exec import CONVERSATION, WorkspaceRefused, 
 from ..presentation import TAIL_PRESENTATION
 from ..protocol import err
 from ..registry import ToolRegistry
-from .shell_common import RESET_DESCRIPTION, ArtifactInput, parse_shell_call, run_argv, shell_observation
+from .shell_common import (
+    RESET_DESCRIPTION,
+    ArtifactInput,
+    parse_shell_call,
+    run_argv,
+    shell_argv,
+    shell_observation,
+)
 
 CODE_SHELL_TOOL = "core.code_shell"
 
@@ -59,7 +66,10 @@ CODE_SHELL_TOOL = "core.code_shell"
 class Params(BaseModel):
     command: str = Field(
         ...,
-        description="Shell command, run with bash -lc in /scratch (pipes, &&, redirection and variables work).",
+        description=(
+            "Shell command, run with bash -c in /scratch (pipes, &&, redirection and variables work). "
+            "No shell startup file is read: set the variables a command needs in the command."
+        ),
     )
     workspace: Optional[Literal["conversation", "fresh"]] = Field(
         default=None,
@@ -100,14 +110,14 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         )
     except (ValueError, WorkspaceRefused) as exc:
         return err(str(exc))
-    return run_argv(motet, workspace, ["bash", "-lc", command], call, tool_name=CODE_SHELL_TOOL)
+    return run_argv(motet, workspace, shell_argv(command), call, tool_name=CODE_SHELL_TOOL)
 
 
 def register(registry: ToolRegistry) -> None:
     registry.register(
         name=CODE_SHELL_TOOL,
         description=(
-            "Run a shell command (bash -lc) in this conversation's workspace, a sandbox on the code stack "
+            "Run a shell command (bash -c) in this conversation's workspace, a sandbox on the code stack "
             "(Python with uv, Node and npm, git, jq, build tools, LibreOffice, Poppler, pandoc). "
             "Use it to write, build, test and run your own code and to process files. Files under /scratch stay for "
             "the rest of the conversation; workspace: \"fresh\" gives a clean one for one call, and reset: true "
@@ -116,9 +126,14 @@ def register(registry: ToolRegistry) -> None:
             "output_paths keeps other files without sending them. To read, write or edit one file, or to look at "
             "an image you made, use core.code_file_read, core.code_file_write or core.code_file_edit instead; "
             "search with rg or find here. A process this call leaves running ends with the call: start a server, "
-            "watcher or REPL that must keep running with core.code_process instead. For a slow command that ends by "
-            "itself, while you do other work, call this tool through core.tool_call with wait set to false: the result "
-            "then comes to you when the command ends. Do not use it for an activated "
+            "watcher or REPL that must keep running with core.code_process instead, and a command that may take over 5 "
+            "minutes, since a call is stopped then. When no other agent works in this workspace, run any shorter "
+            "command here, or through core.tool_call with wait set to false when you have other work meanwhile: the "
+            "result then comes to you when it ends. Only while other agents work here (your task says so, or a "
+            "sub-agent you started has not finished), start any command that may take over 30 seconds with "
+            "core.code_process: a workspace runs one shell command at a time, so theirs would wait for yours, and a "
+            "process holds nobody up. A timing run stays here even then: beside other commands its numbers are off. "
+            "Do not use it for an activated "
             "skill's commands: use core.skill_shell instead. When a command needs the user's account for a service "
             "(gh or git says it is not logged in), call core.lockbox_ask with for_code set to true (through "
             "core.tool_call where it is not in your tool list) and never ask the user for a token; the user's "

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-25
 
 Description:
     A request's ``intercepts`` are the Lockbox entries a person lets a
@@ -21,7 +21,8 @@ Description:
       and a quiesce drops everything;
     - in a gated Docker workspace the gate takes them from a header that
       came over its proven link (TLS keyed on the link's secret; an owner
-      without it fails the handshake) and passes on no value and no key;
+      without it fails the handshake) and passes on no value and no key,
+      and its proxy holds them only once the request has its turn;
     - a credential a host answered 401 to is named in the call's answer;
     - a refresh with no command is taken only while the hold it names is
       the one held, on every holder, and every result names the hold in
@@ -391,6 +392,91 @@ def test_a_gates_refresh_renews_only_the_hold_it_holds_and_the_workspace_answers
     assert made["hold"] == "turn" and renewed["hold"] == "turn" and value == "renewed"
     assert stale["hold"] == "fire" and after == ("", "fire", "fire")
     assert "hold" not in lost
+
+
+def test_a_gate_changes_nothing_for_a_running_command_until_a_requests_turn_and_a_stale_renewal_waits_for_none(
+        short_dir) -> None:
+    from motet.core.seat.workspace_gate import WorkspaceGate
+
+    net_dir, scratch = os.path.join(short_dir, "net"), os.path.join(short_dir, "scratch")
+    os.makedirs(net_dir)
+    os.makedirs(scratch)
+    policy = {"mode": "open", "hosts": []}
+
+    async def run():
+        gate = WorkspaceGate(policy, secret="s3", net_dir=net_dir, port=0, key_dir=os.path.join(short_dir, "keys"))
+        await gate.listen()
+        networks = server_mod.GatedNetwork(policy, net_dir, ca_paths=(os.path.join(short_dir, "view", "ca.pem"),))
+        server = server_mod.WorkspaceLinkServer(
+            launcher=server_mod.plain_launcher, env=server_mod.plain_env, root=scratch, networks=networks,
+            link_socket=os.path.join(net_dir, server_mod.NET_LINK_SOCKET))
+        await server.listen()
+        port = gate.server.sockets[0].getsockname()[1]
+        listing = {"type": "process", "action": "list", "secret": "s3", "lane": "b"}
+
+        def held():
+            return gate.hold_id, gate.proxy.intercepts.match("github.com")[0].value
+
+        script = "import os, time; open('started', 'w').close()\nwhile not os.path.exists('go'): time.sleep(0.02)"
+        running = asyncio.ensure_future(_call(port, {
+            "type": "exec", "argv": [sys.executable, "-c", script], "cwd": scratch, "timeout": 20, "secret": "s3",
+            "lane": "a", "intercepts": _intercepts(level="write", hold="turn")}))
+        while not os.path.exists(os.path.join(scratch, "started")):
+            await asyncio.sleep(0.02)
+        # The same access with newer values, and a renewal that names another hold: neither waits for the command.
+        same = await _call(port, {**listing, "intercepts": _intercepts("newer", "write", hold="turn2")})
+        stale = await _call(port, {**listing, "intercepts": _intercepts("late", "write", hold="turn", refresh=True)})
+        again = await _call(port, {**listing, "intercepts": _intercepts("newest", "write", hold="turn3")})
+        before = held()
+        # Another level waits for the command, and until then the gate's proxy serves the command as before.
+        changing = asyncio.ensure_future(_call(port, {**listing, "intercepts": _intercepts("", "read", hold="fire")}))
+        await asyncio.sleep(0.3)
+        during, waited = held(), not changing.done() and not running.done()
+        open(os.path.join(scratch, "go"), "w").close()
+        ran, changed = await running, await changing
+        after = held()
+        # An owner that goes while its request waits leaves nothing held for it.
+        await server._setup.acquire()
+        _reader, owner = await asyncio.open_connection("127.0.0.1", port, ssl=client_context("s3"))
+        request = {"type": "process", "action": "list", "lane": "b", "intercepts": _intercepts("gone", hold="gone")}
+        owner.write(json.dumps(request).encode() + b'\n{"type": "run"}\n')
+        while not server._setup._waiters:
+            await asyncio.sleep(0.02)
+        owner.close()
+        await owner.wait_closed()
+        await asyncio.sleep(0.2)
+        server._setup.release()
+        await asyncio.sleep(0.2)
+        left = held()
+        server.server.close()
+        await gate.close()
+        return same, stale, again, before, during, waited, ran, changed, after, left
+
+    same, stale, again, before, during, waited, ran, changed, after, left = asyncio.run(run())
+    assert (same["hold"], stale["hold"], again["hold"]) == ("turn2", "turn2", "turn3")
+    assert before == ("turn3", "newest") and during == before and waited
+    assert ran["exit_code"] == 0 and changed["hold"] == "fire" and after == ("fire", "")
+    assert left == ("fire", "")
+
+
+def test_what_a_gate_passes_on_before_the_turn_says_what_is_allowed_and_carries_no_value(tmp_path) -> None:
+    from motet.core.seat.workspace_gate import WorkspaceGate
+
+    gate = WorkspaceGate({"mode": "open"}, secret="s3", net_dir=str(tmp_path))
+
+    def access(intercepts: Any) -> Any:
+        line, brought = gate.relayed(json.dumps({"type": "read", "intercepts": intercepts,
+                                                 "upstreams": [{"name": "deepl", "value": "k-secret"}]}).encode())
+        assert VALUE not in line.decode() and "PRIVATE KEY" not in line.decode() and "k-secret" not in line.decode()
+        assert brought["intercepts"] == intercepts and not gate.proxy.intercepts and not gate.proxy.upstreams
+        return server_mod.request_access(json.loads(line))
+
+    # The same words for it as a request that reaches a workspace with no gate.
+    for one in (_intercepts(), _intercepts(level="write"), _intercepts(""), {"authority": "", "credentials": []}):
+        direct = {"intercepts": one, "upstreams": [{"name": "deepl", "value": "k-secret"}]}
+        assert access(one) == server_mod.request_access(direct)
+    assert access(_intercepts("newer")) == access(_intercepts())
+    assert "entries" not in access(_intercepts(hold="h", refresh=True))
 
 
 def test_bubblewrap_binds_the_ca_bundle_into_a_tmpfs_under_run_and_nowhere_else() -> None:

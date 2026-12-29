@@ -52,6 +52,8 @@ and the rest — and orchestration composes them into turns.
 The `prepare_context` distributed command uses the provider pipeline in
 `motet.core.orchestration.context` to keep context assembly modular. Providers
 run in deterministic order for conversation history replay, memory recall,
+the Files section, the connected-device line (a person with a device connected
+is told which device tools it offers, so the model looks for them),
 artifact content parts, the disabled RAG extension point, and token budgeting.
 The token budget stage also puts one line before the oldest kept turn when
 earlier turns are left out, saying how many and to search them with
@@ -67,11 +69,13 @@ calibration ratio, the provider's reported prompt tokens over the estimate
 for the same model, which `agent_turn` reads from the previous turn's
 assistant message. `prompt_fit.py` holds the rest of fitting a prompt to a
 model: its context window (the catalog's, or one a
-refusal named), its prompt limit, and clearing a turn's older tool outputs
+refusal named), its prompt limit, and clearing older tool outputs
 to stubs that name their stored artifact, which the agentic loop runs
 before each model call. A turn's history size is the agent's
 `history_tokens`, else the organization's memory-policy default, else
-`MOTET_HISTORY_TOKENS`, held to the organization's ceiling.
+`MOTET_HISTORY_TOKENS`, held to the organization's ceiling. Over it, stored
+tool results that a sub-agent's history holds in full are replaced by notes,
+the oldest first, before any turn is dropped.
 
 ### **Worker Coordination**
 - **State-Aware Routing** - Routes commands to workers that serve their component

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     The `agent_turn` command: one complete turn of agent execution.
@@ -108,7 +108,9 @@ Notes:
       default in its memory policy, else ``MOTET_HISTORY_TOKENS``, under the
       organization's ceiling, then the model's limits
       (``resolve_history_tokens``). The memory policy is read once a turn,
-      for this and the prompt's memory section.
+      for this and the prompt's memory section. ``history_tokens_for_run``
+      sizes the history of a sub-agent that is asked again the same way, with
+      its caller's organization settings and its own model and spend rails.
     - Token calibration: the previous root turn's record
       (``token_calibration`` on its assistant message) is used only when it
       ran the same model; it goes on ``motet.metadata`` for
@@ -443,21 +445,43 @@ def _history_setting(agent_config: Any, policy: Any) -> Tuple[int, str]:
     return int(setting), "setting"
 
 
+def _sized_history(agent_config: Any, policy: Any, rails: Tuple[Optional[float], Optional[int]], *,
+                   provider: Optional[str], model: Optional[str],
+                   learned_window: Optional[int] = None) -> Tuple[int, str]:
+    """The history size its settings and the model allow, and which limit set it.
+
+    ``rails`` are the run's dollar and prompt-token limits; ``None`` is the stack's default.
+    """
+    from motet.core.orchestration.context.token_budget import resolve_history_tokens
+
+    cfg = get_config()
+    max_cost_usd, max_prompt_tokens = rails
+    setting, setting_label = _history_setting(agent_config, policy)
+    return resolve_history_tokens(
+        setting, provider=provider, model=model, setting_label=setting_label, learned_window=learned_window,
+        max_prompt_tokens=int(cfg.agent_max_prompt_tokens if max_prompt_tokens is None else max_prompt_tokens),
+        max_cost_usd=float(cfg.agent_max_cost_usd if max_cost_usd is None else max_cost_usd),
+    )
+
+
 def _turn_history_tokens(agent_config: Any, ctx: Dict[str, Any], provider: Optional[str],
                          model_name: Optional[str], *, policy: Any = None,
                          learned_window: Optional[int] = None) -> Tuple[int, str]:
     """How much history the turn's model sees, in tokens, and which limit set it (``resolve_history_tokens``)."""
-    from motet.core.orchestration.context.token_budget import resolve_history_tokens
+    return _sized_history(agent_config, policy, _turn_spend_rails(agent_config, ctx),
+                          provider=provider or DEFAULT_MODEL_PROVIDER, model=model_name or DEFAULT_MODEL_NAME,
+                          learned_window=learned_window)
 
-    cfg = get_config()
-    max_cost_usd, max_prompt_tokens = _turn_spend_rails(agent_config, ctx)
-    setting, setting_label = _history_setting(agent_config, policy)
-    return resolve_history_tokens(
-        setting, provider=provider or DEFAULT_MODEL_PROVIDER, model=model_name or DEFAULT_MODEL_NAME,
-        max_prompt_tokens=int(cfg.agent_max_prompt_tokens) if max_prompt_tokens is None else int(max_prompt_tokens),
-        max_cost_usd=float(cfg.agent_max_cost_usd) if max_cost_usd is None else float(max_cost_usd),
-        setting_label=setting_label, learned_window=learned_window,
-    )
+
+def history_tokens_for_run(motet: Any, data: Any) -> int:
+    """How much history a run that is not a turn of its own sees, in tokens: a sub-agent asked again.
+
+    The calling agent's organization settings and the run's own model and spend rails.
+    """
+    policy = _turn_memory_policy(motet, str(data.parent_agent_id or data.agent_id))
+    tokens, _ = _sized_history(None, policy, (data.max_cost_usd, data.max_prompt_tokens),
+                               provider=data.model_provider, model=data.model_name)
+    return tokens
 
 
 def _agent_data_for_turn(

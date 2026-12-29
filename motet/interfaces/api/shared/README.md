@@ -28,9 +28,17 @@ The public error contract over HTTP. A failure answers with its status and `{"de
 
 **`own_conversation(principal, conversation_id)`**: the caller's (project, tenant, principal) when the conversation is theirs, else 404 (another person's and an unclaimed conversation look like none; admins get no standing). The workspaces and previews routes use it for the person's own endpoints.
 
+#### `open_requests.py`
+
+How many requests this process is in the middle of that a stop would lose: ordinary requests, streams nobody can resume (`/v1/`, bundle validation) and jobs whose end only this process writes (`work_to_finish`). The internal app answers it at `GET /open-requests`; a hosted deploy waits for 0 before it stops an API it has replaced.
+
 #### `turn_delivery.py`
 
 What a chat request does in its conversation: **`deliver`** starts a turn, joins the running one, or queues, interrupts or refuses as `if_running` asks; **`joined_turn_frames`** is the stream of a request whose message joined a turn; **`edit_queued`**, **`delete_queued`** and **`send_queued`** serve the queue routes.
+
+#### `agent_guide.py`
+
+What a stack tells a reader who is not signed in. **`llms_text(...)`** is the body of `GET /llms.txt`: a short Markdown page for programs and AI agents that says what answers at the address, where the documentation is and how a program signs in. **`docs_address(configured)`** is the documentation address `GET /help` redirects to and the page links: `MOTET_DOCS_URL` when it is an http(s) URL, else `https://docs.motet.dev`. `create_app` serves both routes without a sign-in.
 
 #### `surfaces.py`
 

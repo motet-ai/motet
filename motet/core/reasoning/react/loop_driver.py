@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-24
 
 Description:
     In-process driver for the agentic ReAct loop. ``agentic_loop`` is
@@ -337,6 +337,7 @@ def run_agentic_loop(motet: Any, data: AgenticLoopData) -> Dict[str, Any]:
                         current = end.next_step
                         continue
                     _stamp_text(motet, current, end.result)
+                    inbox.history = current.conversation_history
                     return _attach_loop_cache(end.result, current)
                 return {"result": result}
 

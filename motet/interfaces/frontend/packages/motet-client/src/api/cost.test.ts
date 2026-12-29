@@ -5,16 +5,47 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-07
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Unit tests for pricing a stopped turn from conversation rollups taken
- *     before and after the stop.
+ *     before and after the stop, and for the per-person cost read: its
+ *     query string and a refusal as an error.
  *     Run: npx tsx --test src/api/cost.test.ts
  */
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { settleStoppedTurnCost, turnCostFromSummaries, type ConversationCostSummary } from "./cost.ts";
+import { afterEach, test } from "node:test";
+import { getPeopleCost, settleStoppedTurnCost, turnCostFromSummaries, type ConversationCostSummary } from "./cost.ts";
+import { MotetApiError } from "./errors.ts";
+
+const realFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
+
+test("getPeopleCost sends only what was asked and returns the page", async () => {
+  const urls: string[] = [];
+  const page = { tenant_id: "acme", from: "2026-12-01", to: "2026-12-31", people: [], total_people: 0,
+                 total_cost_usd: 0, total_requests: 0, total_tokens: 0, next_cursor: null };
+  globalThis.fetch = (async (url: string) => {
+    urls.push(url);
+    return new Response(JSON.stringify(page), { status: 200, headers: { "Content-Type": "application/json" } });
+  }) as typeof fetch;
+  const access = { headers: { Authorization: "Bearer sa_x" } };
+  assert.deepEqual(await getPeopleCost(access), page);
+  await getPeopleCost(access, { from: "2026-12-01", to: "2026-12-31", provider: "portal",
+                                principalId: "idp:portal:u 1", limit: 50, cursor: "abc" });
+  assert.deepEqual(urls, [
+    "/api/v1/cost/people",
+    "/api/v1/cost/people?from=2026-12-01&to=2026-12-31&provider=portal&principal_id=idp%3Aportal%3Au+1&limit=50&cursor=abc",
+  ]);
+});
+
+test("getPeopleCost: a refusal is an error with the API's message", async () => {
+  globalThis.fetch = (async () => new Response(JSON.stringify({ detail: "access_denied" }), {
+    status: 403, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+  await assert.rejects(getPeopleCost({ headers: {} }), (error: unknown) => error instanceof MotetApiError);
+});
 
 const noSleep = async () => undefined;
 

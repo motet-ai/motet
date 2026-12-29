@@ -5,14 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-28
 
 Description:
     An organization's admin adds, changes, disables and deletes its
     identity providers over ``/api/v1/identity-providers``: what is
     checked against the organization (the stack's own issuer, the
     project, the surfaces, readable keys), the Audit row each change
-    writes first, and who is refused.
+    writes first, and who is refused. And the list of a provider's
+    people: its pages, its cursor, and who may read it.
 
 Dependencies:
     - motet.interfaces.api.v1.identity_providers / motet.core.security.identity_provider_admin: the code under test
@@ -24,13 +25,15 @@ Usage:
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterator, List
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from motet.core.security import identity_provider_tokens as tokens
+from motet.core.security.principal_directory import PrincipalDirectory, PrincipalEntry
 from tests.fixtures.identity_providers import AUDIENCE, ISSUER, ORIGIN, signing_key
 from tests.fixtures.memory_redis import MemoryRedis
 
@@ -215,3 +218,85 @@ def test_only_the_organizations_admins_manage_its_providers(client: TestClient) 
 def test_a_record_that_cannot_be_read_is_503(client: TestClient, memory_records: Dict[str, Any]) -> None:
     memory_records["identity_providers"].fail = RuntimeError("catalog down")
     assert client.get(URL, headers=ADMIN).status_code == 503
+
+
+class _People(PrincipalDirectory):
+    """A provider's people in memory, newest first, as the catalog reads them."""
+
+    def __init__(self, entries: List[PrincipalEntry], *, broken: bool = False) -> None:
+        self.entries, self.broken = entries, broken
+
+    def provider_people(self, tenant_id: str, provider: str, *, limit: int = 50,
+                        before: Optional[Tuple[datetime, str]] = None) -> List[PrincipalEntry]:
+        if self.broken:
+            raise RuntimeError("catalog down")
+        found = sorted((e for e in self.entries if e.tenant_id == tenant_id and e.provider == provider),
+                       key=lambda e: (e.last_seen_at, e.principal_id), reverse=True)
+        if before is not None:
+            found = [e for e in found if (e.last_seen_at, e.principal_id) < before]
+        return found[:limit]
+
+    def provider_people_count(self, tenant_id: str, provider: str) -> int:
+        return len([e for e in self.entries if e.tenant_id == tenant_id and e.provider == provider])
+
+
+def _seen(minute: int) -> datetime:
+    return datetime(2026, 12, 28, 9, minute, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def people(monkeypatch: pytest.MonkeyPatch) -> _People:
+    entries = [PrincipalEntry("acme", f"idp:portal:user-{n}", display_name=f"User {n}", last_seen_at=_seen(n),
+                              first_seen_at=_seen(0), roles=("limited",), provider="portal") for n in range(1, 6)]
+    entries.append(PrincipalEntry("acme", "idp:partners:zed", last_seen_at=_seen(30), provider="partners"))
+    entries.append(PrincipalEntry("acme", "ada", email="ada@acme.example", last_seen_at=_seen(40)))
+    entries.append(PrincipalEntry("globex", "idp:portal:other", last_seen_at=_seen(50), provider="portal"))
+    fake = _People(entries)
+    monkeypatch.setattr("motet.interfaces.api.v1.identity_providers.get_principal_directory", lambda: fake)
+    return fake
+
+
+def test_an_admin_pages_through_a_providers_people_newest_first(client: TestClient, people: _People) -> None:
+    first = client.get(f"{URL}/portal/people?limit=2", headers=ADMIN)
+    assert first.status_code == 200, first.text
+    page = first.json()
+    assert (page["tenant_id"], page["provider_id"], page["total"]) == ("acme", "portal", 5)
+    assert [p["principal_id"] for p in page["people"]] == ["idp:portal:user-5", "idp:portal:user-4"]
+    assert page["people"][0] == {"principal_id": "idp:portal:user-5", "display_name": "User 5",
+                                 "first_seen_at": _seen(0).isoformat(), "last_seen_at": _seen(5).isoformat()}
+    seen: List[str] = []
+    cursor = page["next_cursor"]
+    while cursor:
+        page = client.get(f"{URL}/portal/people", params={"limit": 2, "cursor": cursor}, headers=ADMIN).json()
+        seen += [p["principal_id"] for p in page["people"]]
+        cursor = page["next_cursor"]
+    # Every other person once, and neither another provider's, a member, nor another organization's.
+    assert seen == ["idp:portal:user-3", "idp:portal:user-2", "idp:portal:user-1"]
+
+
+def test_the_last_page_and_an_unknown_provider_carry_no_cursor(client: TestClient, people: _People) -> None:
+    whole = client.get(f"{URL}/portal/people?limit=5", headers=ADMIN).json()
+    assert len(whole["people"]) == 5 and whole["next_cursor"] is None
+    none = client.get(f"{URL}/gone/people", headers=ADMIN)
+    assert none.status_code == 200 and none.json() == {
+        "tenant_id": "acme", "provider_id": "gone", "people": [], "total": 0, "next_cursor": None}
+
+
+def test_a_providers_people_are_the_admins_to_read(client: TestClient, people: _People) -> None:
+    assert client.get(f"{URL}/portal/people", headers=MEMBER).status_code == 403
+    # Staff name the organization; an admin of one organization cannot name another.
+    assert client.get(f"{URL}/portal/people?tenant_id=acme", headers=STAFF).json()["total"] == 5
+    assert client.get(f"{URL}/portal/people?tenant_id=globex", headers=ADMIN).status_code == 403
+
+
+def test_a_malformed_id_cursor_or_page_size_is_refused(client: TestClient, people: _People) -> None:
+    assert client.get(f"{URL}/Not_An_Id/people", headers=ADMIN).status_code == 400
+    assert client.get(f"{URL}/portal/people?cursor=not-a-cursor", headers=ADMIN).status_code == 400
+    assert client.get(f"{URL}/portal/people?limit=0", headers=ADMIN).status_code == 422
+    assert client.get(f"{URL}/portal/people?limit=201", headers=ADMIN).status_code == 422
+
+
+def test_a_directory_that_cannot_be_read_answers_503(client: TestClient, people: _People) -> None:
+    people.broken = True
+    answer = client.get(f"{URL}/portal/people", headers=ADMIN)
+    assert answer.status_code == 503 and "could not be read" in answer.json()["detail"]

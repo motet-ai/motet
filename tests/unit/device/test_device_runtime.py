@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-28
 
 Description:
     A ``DeviceRuntime`` linked to a stand-in broker over a socket pair:
@@ -366,6 +366,75 @@ def test_the_runtime_serves_exactly_the_interfaces_device_side() -> None:
     assert set(LEAVES) == set(DEVICE_LEAVES)
     for tool in DEVICE_LEAVES:
         assert f"args.{tool}" in spec.definitions and f"result.{tool}" in spec.definitions
+
+
+async def test_the_runtime_says_when_its_link_is_up_when_it_ends_and_why_it_failed() -> None:
+    """``on_state`` hears linked at ready, ended when that link closes, and failed with the error when none opens."""
+    left, right = socket.socketpair()
+    broker = StandInBroker()
+    said: List[Tuple[str, Any]] = []
+    dials = 0
+
+    async def connect() -> Tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        nonlocal dials
+        dials += 1
+        if dials == 1:
+            return await asyncio.open_connection(sock=left)
+        raise OSError("certificate verify failed")
+
+    async def broker_side() -> None:
+        reader, writer = await asyncio.open_connection(sock=right)
+        link = await session.accept(reader, writer, keys=BROKER, device_id="dev_1",
+                                    check_static=lambda key: key == DEVICE.public)
+        broker.peer = LinkPeer(link, side=SIDE_BROKER, handlers={"ready": broker.ready_handler})
+        serving = asyncio.ensure_future(broker.peer.run())
+        while not said:
+            await asyncio.sleep(0.01)
+        serving.cancel()
+        await link.close()  # the broker parks: the link ends
+
+    failed = asyncio.Event()
+
+    def on_state(state: str, error: Any) -> None:
+        said.append((state, error))
+        if state == "failed":
+            failed.set()
+
+    runtime = DeviceRuntime(config=DeviceConfig(), keys=DEVICE, device_id="dev_1", broker_public=BROKER.public,
+                            connect=connect, on_state=on_state)
+    broker_task = asyncio.ensure_future(broker_side())
+    device_task = asyncio.ensure_future(runtime.run_forever())
+    await asyncio.wait_for(failed.wait(), 10)
+    runtime.stop()
+    await asyncio.wait_for(device_task, 5)
+    await broker_task
+    assert said == [("linked", None), ("ended", None), ("failed", "certificate verify failed")]
+
+
+def test_the_entry_point_writes_the_link_state_status_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``build_runtime`` says connecting at once, and each later change lands in ``link.json`` with this pid."""
+    import base64
+
+    from motet_device import main as entry
+    from motet_sdk.link import device_home as dh
+
+    dh.load_or_create_key(tmp_path / dh.KEY_FILE)
+    dh.save_registration(tmp_path, dh.DeviceRegistration(
+        api_url="http://localhost:8000", device_id="dev_1", device_token="ld_t", device_name="laptop",
+        principal_id="alice", tenant_id="acme", relay_address="localhost:6393",
+        broker_public_key=base64.b64encode(BROKER.public).decode()))
+    runtime = entry.build_runtime(tmp_path)
+    assert dh.load_link_state(tmp_path, os.getpid())["state"] == dh.LINK_CONNECTING
+    assert dh.load_link_state(tmp_path, os.getpid() + 1) is None  # another run's file says nothing about this one
+    runtime._say("failed", "the relay refused this device: revoked")
+    failed = dh.load_link_state(tmp_path, os.getpid())
+    assert (failed["state"], failed["error"]) == (dh.LINK_FAILED, "the relay refused this device: revoked")
+    runtime._say("linked")
+    assert dh.load_link_state(tmp_path, os.getpid())["state"] == dh.LINK_LINKED
+    runtime._say("ended")  # no relay connection is open here, so the device is connecting again
+    assert dh.load_link_state(tmp_path, os.getpid())["state"] == dh.LINK_CONNECTING
+    with pytest.raises(ValueError):
+        dh.save_link_state(tmp_path, "online")
 
 
 async def test_stop_ends_a_waiting_runtime_at_once() -> None:

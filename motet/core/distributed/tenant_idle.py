@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-20
+Last Modified: 2026-12-28
 
 Description:
     The policy that drives seats to zero. ``ensure_tenant_seat`` and
@@ -84,6 +84,11 @@ Notes:
       tenant holds is dropped, so no managed process resumes from memory
       after the work (a process started with ``restart: on_wake`` starts
       again; any other is ``lost``).
+    - ``sleep_tenant`` is that release with the tenant's own Valkey put to
+      sleep under the same lock, and nothing else: every seat of the
+      tenant is off its host, each on its usual path, until its next
+      command wakes it (a seat host about to restart its agent on other
+      seat addresses asks for it, ``seats.host_sleep``).
     - A tenant with a live hold (``SeatRegistry.hold_tenant``: work no
       roster counts, such as a publish listing a version in a seat) is
       busy: not released while held, by the sweep or a quiet-only lease
@@ -239,26 +244,33 @@ def tenant_activity(tenant_id: str, *, running: Any = None, registry: Any = None
 
     ``unlisted`` is the tenant's running worker seats the roster does not
     list for it (``unlisted_tenant_seats``); a row they still have counts
-    its commands in flight. ``static`` is the Compose workers routed to it
+    its commands in flight. A worker leaving routing (``terminating``) is no
+    seat to route to, and what it still runs counts, whether or not the host
+    can say what it runs. ``static`` is the Compose workers routed to it
     (``static_tenant_workers``): not seats, so nothing releases them.
     """
-    from motet.core.distributed.worker_readiness import get_readiness_service
+    from motet.core.distributed.worker_readiness import WorkerState, get_readiness_service
 
     seats: List[str] = []
+    leaving: Set[str] = set()
     active = 0
     last_command_at = 0.0
     workers = get_readiness_service().get_tenant_workers(tenant_id)
     for info in workers.values():
-        if _assignment_of(info) != tenant_id or _state_value(info) not in _READY_STATES:
+        state = _state_value(info)
+        if _assignment_of(info) != tenant_id or (state not in _READY_STATES and state != WorkerState.TERMINATING.value):
             continue
         if _is_ghost_seat(info, running=running):
             continue
-        seats.append(str(info.worker_id))
+        if state == WorkerState.TERMINATING.value:
+            leaving.add(str(info.worker_id))
+        else:
+            seats.append(str(info.worker_id))
         active += max(0, int(getattr(info, "active_commands", 0) or 0))
         last_command_at = max(last_command_at, _float_or_zero(getattr(info, "last_command_at", 0)))
     unlisted = unlisted_tenant_seats(tenant_id, seats, running=running)
     static = static_tenant_workers(workers, tenant_id, running=running)
-    for seat_id in unlisted:
+    for seat_id in (s for s in unlisted if s not in leaving):
         active += max(0, int(getattr(workers.get(seat_id), "active_commands", 0) or 0))
         last_command_at = max(last_command_at, _float_or_zero(getattr(workers.get(seat_id), "last_command_at", 0)))
 
@@ -355,7 +367,8 @@ _VALKEY_POLL_S = 2.0
 MOVE_VALKEY_WAIT_S = 60.0
 
 
-def sleep_tenant_valkey(tid: str, backend: Any, *, wait_seconds: float = 0.0, registry: Any = None) -> Dict[str, Any]:
+def sleep_tenant_valkey(tid: str, backend: Any, *, wait_seconds: float = 0.0, registry: Any = None,
+                        past_keep_awake: bool = False) -> Dict[str, Any]:
     """Put ``tid``'s own Valkey to sleep now (``sleep_now``: no sleep grace); the caller holds the tenant's seat lock.
 
     ``status`` is ``asleep`` (``outcome``: its record's state, ``hibernated``
@@ -366,6 +379,8 @@ def sleep_tenant_valkey(tid: str, backend: Any, *, wait_seconds: float = 0.0, re
     that a release's trailing work clears (``_VALKEY_SETTLING``) is asked
     again every two seconds for up to ``wait_seconds``; when that runs out
     the reason says what was still keeping it up and for how long.
+    ``past_keep_awake`` sleeps a Valkey its plan keeps awake too: for a
+    host whose agent's restart would end it (``sleep_tenant``).
     """
     from motet.core.distributed.seats.registry import get_seat_registry
     from motet.core.distributed.tenant_valkey_sleep import sleep_now, valkey_asleep
@@ -380,7 +395,7 @@ def sleep_tenant_valkey(tid: str, backend: Any, *, wait_seconds: float = 0.0, re
     if valkey_asleep(tid, registry):
         return {"status": "asleep", "outcome": outcome(), "changed": False, "waited_s": 0.0}
     domain = TenantDomainRegistry().get_domain(tid)
-    if domain is not None and getattr(domain, "valkey_keep_awake", False):
+    if domain is not None and getattr(domain, "valkey_keep_awake", False) and not past_keep_awake:
         return {"status": "refused", "reason": "kept awake by its plan (valkey_keep_awake)", "waited_s": 0.0}
     started = time.monotonic()
     deadline = started + max(0.0, float(wait_seconds))
@@ -707,7 +722,7 @@ class SeatsNotReleased(RuntimeError):
         self.tenant_id, self.errors = tenant_id, errors
 
 
-def _sleep_valkey_for_move(tid: str, backend: Any) -> Optional[Dict[str, Any]]:
+def _sleep_valkey_for_move(tid: str, backend: Any, *, past_keep_awake: bool = False) -> Optional[Dict[str, Any]]:
     """Put the tenant's own Valkey to sleep for a move (the caller holds the seat lock); None when it has no Valkey
     record or it already sleeps."""
     from motet.core.distributed.seats.registry import get_seat_registry, is_released
@@ -716,7 +731,39 @@ def _sleep_valkey_for_move(tid: str, backend: Any) -> Optional[Dict[str, Any]]:
     record = registry.get(valkey_seat_id(tid))
     if record is None or is_released(record.state):
         return None
+    if past_keep_awake:
+        return sleep_tenant_valkey(tid, backend, wait_seconds=MOVE_VALKEY_WAIT_S, registry=registry, past_keep_awake=True)
     return sleep_tenant_valkey(tid, backend, wait_seconds=MOVE_VALKEY_WAIT_S, registry=registry)
+
+
+def sleep_tenant(tenant_id: str, *, reason: str, wait_seconds: float = 60.0, past_keep_awake: bool = False) -> Dict[str, Any]:
+    """Release every seat of a tenant and put its own Valkey to sleep, under one hold of its seat lock.
+
+    The release is ``release_and_run``'s (kept-awake workspaces too); the
+    Valkey sleeps last, waiting up to ``MOVE_VALKEY_WAIT_S`` for the
+    release's trailing work. ``errors`` names every seat still running
+    with why, the Valkey included; empty means nothing of the tenant runs.
+    A Valkey its plan keeps awake stays up unless ``past_keep_awake``;
+    ``kept_awake`` says the plan does, so the caller wakes it again.
+    Raises RuntimeError when the seat lock is held past ``wait_seconds``.
+    """
+    from motet.core.distributed.seats.lifecycle import get_lifecycle_service
+
+    from motet.core.tenancy.tenant_domains import TenantDomainRegistry
+
+    tid = normalize_tenant_id(tenant_id)
+    backend = get_lifecycle_service()._backend
+    ttl = int(900 + MOVE_VALKEY_WAIT_S)
+    # The stored record: the projection is in its Valkey, which may already sleep while a kept-awake workspace runs.
+    domain = TenantDomainRegistry().stored_domains([tid]).get(tid)
+    kept_awake = bool(domain is not None and getattr(domain, "valkey_keep_awake", False))
+    released, valkey = release_and_run(tid, lambda: _sleep_valkey_for_move(tid, backend, past_keep_awake=past_keep_awake),
+                                       reason=reason, wait_seconds=wait_seconds, ttl_seconds=ttl)
+    errors = release_errors(released)
+    if valkey is not None and valkey.get("status") != "asleep":
+        errors[valkey_seat_id(tid)] = f"its Valkey did not sleep: {valkey.get('reason') or valkey.get('status')}"
+    logger.info("tenant_slept", tenant_id=tid, reason=reason, errors=len(errors), kept_awake=kept_awake)
+    return {"tenant_id": tid, "released": released, "valkey": valkey, "errors": errors, "kept_awake": kept_awake}
 
 
 def release_errors(report: Dict[str, Any]) -> Dict[str, str]:
@@ -1669,6 +1716,6 @@ __all__ = [
     "SeatsNotReleased", "drop_memory_files", "mcp_server_snapshot_ttl_seconds", "memory_ttl_seconds",
     "release_and_run", "release_errors", "release_seat", "release_tenant",
     "retire_idle_mcp_server_seats", "retire_idle_workspaces",
-    "retire_own_workspaces", "SeatUnknown", "sleep_tenant_valkey", "sweep_idle_tenants", "tenant_activity",
+    "retire_own_workspaces", "SeatUnknown", "sleep_tenant", "sleep_tenant_valkey", "sweep_idle_tenants", "tenant_activity",
     "workspace_retire_ttl_seconds",
 ]

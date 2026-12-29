@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-28
 
 Description:
 Unit tests for `motet local` stack management commands, including the
@@ -68,6 +68,14 @@ def _no_roster_cleanup(request: pytest.FixtureRequest, monkeypatch: pytest.Monke
 def _isolate_local_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MOTET_LOCAL_MODE", "docker")
     monkeypatch.setenv("MOTET_FC_COMPOSE_IN_LIMA", "0")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_bind_addresses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No bind address from this machine or an earlier test; the engine is Docker Desktop unless a test says otherwise."""
+    for name in ("MOTET_BIND_ADDRESS", "MOTET_PREVIEW_RELAY_BIND_ADDRESS"):
+        monkeypatch.setenv(name, "")
+    monkeypatch.setattr(local_cli.platform, "system", lambda: "Darwin")
 
 
 class _Proc:
@@ -601,21 +609,49 @@ def test_local_mode_lima_persists(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 
+def _device_verifies_relay(tls: Path) -> None:
+    """A TLS handshake as a device makes it: Python's default settings, the relay's CA, the name localhost."""
+    import socket
+    import ssl
+    import threading
+
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(str(tls / "device-relay.crt"), str(tls / "device-relay.key"))
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(10)
+
+    def serve() -> None:
+        try:
+            conn, _addr = listener.accept()
+            with server_context.wrap_socket(conn, server_side=True) as tls_conn:
+                tls_conn.recv(1)
+        except (OSError, ssl.SSLError):
+            pass  # the client's failure is the one the test reports
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        context = ssl.create_default_context(cafile=str(tls / "device-relay-ca.crt"))
+        with socket.create_connection(listener.getsockname(), timeout=10) as raw:
+            with context.wrap_socket(raw, server_hostname="localhost") as client:
+                client.sendall(b"x")
+    finally:
+        thread.join(timeout=10)
+        listener.close()
+
+
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
-def test_local_up_makes_the_device_relays_certificate_from_the_local_ca(tmp_path: Path) -> None:
+def test_local_up_makes_a_device_relay_certificate_a_device_verifies(tmp_path: Path) -> None:
     import subprocess
 
     from motet_sdk.cli import local as local_cli
 
     tls = tmp_path / "tls"
-    tls.mkdir()
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tls / "ca.key"),
-                    "-out", str(tls / "ca.crt"), "-days", "1", "-subj", "/CN=Test-CA"], check=True, capture_output=True)
-    local_cli._ensure_device_relay_cert(tmp_path)
+    assert local_cli._ensure_device_relay_cert(tmp_path) is False  # made, nothing replaced
     crt, ca = tls / "device-relay.crt", tls / "device-relay-ca.crt"
-    assert ca.read_bytes() == (tls / "ca.crt").read_bytes()
-    verify = subprocess.run(["openssl", "verify", "-CAfile", str(ca), str(crt)], capture_output=True, text=True)
-    assert verify.returncode == 0, verify.stderr
+    _device_verifies_relay(tls)
     # ``-text`` prints the names on every openssl; ``-ext subjectAltName`` is missing from LibreSSL (macOS).
     names = subprocess.run(["openssl", "x509", "-in", str(crt), "-noout", "-text"],
                            capture_output=True, text=True).stdout
@@ -623,12 +659,44 @@ def test_local_up_makes_the_device_relays_certificate_from_the_local_ca(tmp_path
     subject = subprocess.run(["openssl", "x509", "-in", str(crt), "-noout", "-subject"], capture_output=True,
                              text=True).stdout
     assert "CN=device-relay" in subject.replace(" ", "")
-    assert not (tls / "device-relay.csr").exists()
-    # Without a CA key: self-signed, and the certificate is its own CA.
-    bare = tmp_path / "bare"
-    (bare / "tls").mkdir(parents=True)
-    local_cli._ensure_device_relay_cert(bare)
-    assert (bare / "tls" / "device-relay-ca.crt").read_bytes() == (bare / "tls" / "device-relay.crt").read_bytes()
+    ca_text = subprocess.run(["openssl", "x509", "-in", str(ca), "-noout", "-text"], capture_output=True, text=True).stdout
+    assert "Certificate Sign" in ca_text and "CA:TRUE" in ca_text
+    # Only the three files stay: the CA's key and the working files are gone.
+    assert sorted(p.name for p in tls.iterdir()) == ["device-relay-ca.crt", "device-relay.crt", "device-relay.key"]
+    assert (tls / "device-relay.key").stat().st_mode & 0o777 == 0o600
+    # A second run keeps a certificate that works.
+    before = crt.read_bytes()
+    assert local_cli._ensure_device_relay_cert(tmp_path) is False and crt.read_bytes() == before
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl")
+def test_local_up_replaces_a_device_relay_certificate_a_device_would_refuse(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    import subprocess
+
+    from motet_sdk.cli import local as local_cli
+
+    tls = tmp_path / "tls"
+    tls.mkdir()
+    # A CA with no key usage that signed the relay's certificate: what older stacks hold.
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tls / "ca.key"),
+                    "-out", str(tls / "device-relay-ca.crt"), "-days", "30", "-subj", "/CN=Old-CA"],
+                   check=True, capture_output=True)
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(tls / "device-relay.key"),
+                    "-out", str(tls / "r.csr"), "-subj", "/CN=device-relay"], check=True, capture_output=True)
+    subprocess.run(["openssl", "x509", "-req", "-in", str(tls / "r.csr"), "-CA", str(tls / "device-relay-ca.crt"),
+                    "-CAkey", str(tls / "ca.key"), "-CAcreateserial", "-out", str(tls / "device-relay.crt"),
+                    "-days", "30"], check=True, capture_output=True)
+    old = (tls / "device-relay-ca.crt").read_bytes()
+    assert local_cli._ensure_device_relay_cert(tmp_path) is True
+    assert (tls / "device-relay-ca.crt").read_bytes() != old
+    assert "Making the device relay's TLS certificate again" in capsys.readouterr().out
+    _device_verifies_relay(tls)
+    # A certificate close to its end is replaced too.
+    monkeypatch.setattr(local_cli, "DEVICE_RELAY_CERT_RENEW_SECONDS", 366 * 24 * 3600)
+    assert local_cli._ensure_device_relay_cert(tmp_path) is True
+    assert "expires within 7 days" in capsys.readouterr().out
+    _device_verifies_relay(tls)
 
 
 def test_the_device_relay_certificate_is_required(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -641,6 +709,12 @@ def test_the_device_relay_certificate_is_required(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(local_cli.shutil, "which", lambda name: None)
     with pytest.raises(click.ClickException, match="openssl is required"):
         local_cli._ensure_device_relay_cert(tmp_path)
+    # With its three files and no openssl there is nothing to check them with: they are kept.
+    kept = tmp_path / "kept" / "tls"
+    kept.mkdir(parents=True)
+    for name in ("device-relay.crt", "device-relay.key", "device-relay-ca.crt"):
+        (kept / name).write_text("pem", encoding="utf-8")
+    assert local_cli._ensure_device_relay_cert(tmp_path / "kept") is False
     monkeypatch.setattr(local_cli.shutil, "which", lambda name: "/usr/bin/openssl")
     monkeypatch.setattr(local_cli.subprocess, "run",
                         lambda *a, **k: SimpleNamespace(returncode=1, stderr="bad key size", stdout=""))
@@ -833,3 +907,33 @@ def test_a_compose_file_setting_that_names_no_file_is_refused(monkeypatch: pytes
     assert out.exit_code == 1
     assert "MOTET_COMPOSE_FILE names" in out.output and "which is not a file" in out.output
 
+
+
+def test_bind_env_keeps_loopback_in_docker_mode(tmp_path: Path) -> None:
+    local_cli._ensure_bind_env(tmp_path, "docker")
+    assert os.environ["MOTET_BIND_ADDRESS"] == ""
+    assert os.environ["MOTET_PREVIEW_RELAY_BIND_ADDRESS"] == ""
+
+
+def test_bind_env_opens_the_ports_for_firecracker_seats_only_when_unset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    local_cli._ensure_bind_env(tmp_path, "firecracker")
+    assert os.environ["MOTET_BIND_ADDRESS"] == "0.0.0.0"
+
+    monkeypatch.setenv("MOTET_BIND_ADDRESS", "")
+    (tmp_path / ".env").write_text('MOTET_BIND_ADDRESS="172.28.0.1"  # the bridge\n', encoding="utf-8")
+    local_cli._ensure_bind_env(tmp_path, "firecracker")
+    assert os.environ["MOTET_BIND_ADDRESS"] == ""  # Compose reads the person's own from .env
+
+
+@pytest.mark.parametrize(("engine", "expected"), [("Ubuntu 24.04.3 LTS", "172.17.0.1"), ("Docker Desktop", "")])
+def test_bind_env_puts_the_preview_port_on_the_linux_bridge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, engine: str, expected: str
+) -> None:
+    monkeypatch.setattr(local_cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(local_cli.subprocess, "run", lambda cmd, **_k: _Proc(
+        stdout=engine if cmd[1] == "info" else "172.17.0.1 "))
+    local_cli._ensure_bind_env(tmp_path, "docker")
+    assert os.environ["MOTET_PREVIEW_RELAY_BIND_ADDRESS"] == expected
+    assert os.environ["MOTET_BIND_ADDRESS"] == ""

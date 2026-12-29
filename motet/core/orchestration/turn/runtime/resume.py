@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     Resume half of Turn Runtime. Lives in ``turn/runtime/resume.py``
@@ -453,7 +453,7 @@ def _finish_spawn_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint) -
         loop_data.spawn_children.extend(pointers)
     logger.info("resume_turn_subagents_finished", checkpoint_id=checkpoint.checkpoint_id,
                 waited=len(waiting), found=len(found))
-    return _answer_call(motet, loop_data, checkpoint, text, status=str(envelope.get("status") or "success"))
+    return _answer_call(motet, loop_data, checkpoint, text, result=envelope)
 
 
 def _finish_ask_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint,
@@ -464,6 +464,7 @@ def _finish_ask_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint,
     from motet.core.reasoning.react.loop_results import add_background_cost
 
     ask = dict(state["ask"])
+    title, target = str(ask.get("title") or ""), str(ask.get("conversation_id") or "")
     found = child_results(motet, [str(ask["ask_id"])]).get(str(ask["ask_id"]))
     answer = asks.answer_of(found or {"_error": True, "message": "the answer was not kept"})
     # The turn's cost up to the approval came back with the call; the rest of it is added here.
@@ -471,17 +472,19 @@ def _finish_ask_wait(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint,
     if later > 0:
         loop_data.usage_accumulator = add_background_cost(loop_data.usage_accumulator, later, by_subagents=0.0)
     logger.info("resume_turn_ask_finished", checkpoint_id=checkpoint.checkpoint_id, status=answer.status)
-    return _answer_call(motet, loop_data, checkpoint,
-                        asks.answer_notice(str(ask.get("title") or ""), str(ask.get("conversation_id") or ""), answer),
-                        status="success" if answer.status == "success" else "error")
+    return _answer_call(motet, loop_data, checkpoint, asks.answer_notice(title, target, answer),
+                        result=asks.answer_envelope(title, target, answer))
 
 
 def _answer_call(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint, text: str, *,
-                 status: str) -> List[Dict[str, str]]:
+                 result: Dict[str, Any]) -> List[Dict[str, str]]:
     """``text`` as the result of the call the turn waited on, with the display row its step did not write.
+
+    ``result`` is the tool's envelope, which goes into the call's record for later turns.
 
     The row has no preview, as such a call's row has none when nothing was waited for; ``text`` is the model's.
     """
+    from motet.core.commands.builtin.tool import record_awaited_result
     from motet.core.reasoning.react.loop_results import extend_tool_summaries
     from motet.core.tools.presentation import tool_activity_label
 
@@ -492,11 +495,13 @@ def _answer_call(motet: Any, loop_data: Any, checkpoint: TurnCheckpoint, text: s
     name = call.tool_name if call else "core.spawn_agents"
     loop_data.conversation_history.append(Message(role="tool", tool_call_id=call_id, name=name, content=text))
     extend_tool_summaries(
-        loop_data.tool_summaries, [{"tool_name": name, "tool_call_id": call_id, "status": status}],
+        loop_data.tool_summaries,
+        [{"tool_name": name, "tool_call_id": call_id, "status": str(result.get("status") or "success")}],
         step=loop_data.current_iteration,
         tool_calls=[{"tool_call_id": call_id, "parameters": _arguments(call)}],
         label_for=lambda tool: tool_activity_label(getattr(motet, "tools", None), tool),
     )
+    record_awaited_result(motet, tool_call_id=call_id, result=result)
     return [{"role": "tool", "tool_call_id": call_id, "name": name, "content": text}]
 
 

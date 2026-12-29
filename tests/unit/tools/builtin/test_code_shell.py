@@ -5,11 +5,11 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-28
+Last Modified: 2026-12-26
 
 Description:
     ``core.code_shell`` resolves its workspace from the call and runs
-    ``bash -lc <command>`` there through ``workspace_exec.run_in_workspace``:
+    ``bash --norc -c <command>`` there through ``workspace_exec.run_in_workspace``:
     the conversation's workspace on the ``code`` stack by default, a fresh
     one keyed on the command id when asked for or when the call has no
     conversation, and a refusal with the cause for ``workspace:
@@ -105,7 +105,7 @@ def test_a_call_with_a_conversation_runs_in_its_workspace_on_the_code_stack(runs
     ws = call["workspace"]
     assert (ws.kind, ws.tenant_id, ws.conversation_id, ws.image_stack, ws.bundle_id, ws.skill_name, ws.call_id) == (
         "conversation", "acme", "conv-1", CODE_STACK, "", "", "")
-    assert call["argv"] == ["bash", "-lc", "cd src && python3 -m pytest -q | tail -3"]
+    assert call["argv"] == ["bash", "--norc", "-c", "cd src && python3 -m pytest -q | tail -3"]
     assert call["cwd"] == "/scratch" and call["correlation_id"] == "cmd-7"
 
 
@@ -208,6 +208,15 @@ def test_files_written_to_the_outputs_folder_are_kept_and_go_with_the_reply(runs
     ]
     assert out["result"]["unkept_files"] == ["/scratch/build.py"]
     assert "/scratch/outputs" in out["result"]["unkept_note"]
+
+
+def test_a_file_a_managed_process_wrote_goes_with_the_reply_once_a_call_names_it(runs, monkeypatch) -> None:
+    """A process's files are not kept by themselves: the call wrote nothing, and names the file in output_paths."""
+    _use(monkeypatch, _ctx(store=_Store()))
+    out = code_shell.run({"command": "ls -l /scratch/outputs", "output_paths": ["/scratch/outputs/talk.mp4"]})
+    saved = out["result"]["output_artifacts"]
+    assert [a["path"] for a in saved] == ["/scratch/outputs/talk.mp4"]
+    assert [(m["artifact_id"], m["filename"]) for m in out["media"]] == [(saved[0]["artifact_id"], "talk.mp4")]
 
 
 def test_a_run_inside_a_tool_call_streams_its_output_to_the_calls_card(runs, monkeypatch) -> None:

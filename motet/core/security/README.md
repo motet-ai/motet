@@ -145,7 +145,7 @@ The package module exports nothing; import each submodule directly
   `MOTET_PEOPLE_SWEEP_DROP_REMOVED` the memberships of removed people end.
   It lists at most 10,000 organizations; a realm with more raises the
   `people_sweep_truncated` alarm and the rest are not swept.
-- `service_accounts.py`: Long-lived `sa_*` tokens, including OpenAI facade policy.
+- `service_accounts.py`: Long-lived `sa_*` tokens, including OpenAI facade policy. Each has one scope that narrows what its roles allow (`scope_allows(scope, path, method)`): `deploy`, `api`, `cost` (the cost reads only) or `erase` (only deleting all of a person's data).
   The token is returned once; everything stored, listed and logged uses its
   reference `sah_…` (`token_ref`), which revokes but never authenticates.
   The record is `catalog.service_accounts` (`service_account_record.py`);

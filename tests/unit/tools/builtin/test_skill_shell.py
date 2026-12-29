@@ -5,12 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-01
+Last Modified: 2026-12-24
 
 Description:
     ``core.skill_shell`` resolves the turn's skill, its stack from the
     bundle's ``config/exec.yaml`` and its workspace from the call, then runs
-    ``bash -lc <command>`` from ``/scratch/skills/<name>`` with the skill's
+    ``bash --norc -c <command>`` from ``/scratch/skills/<name>`` with the skill's
     files placed there: the skill workspace by default (keyed on the bundle
     and skill), a fresh one on the same stack when asked for or with no
     conversation, and a refusal with the cause for ``workspace: skill``
@@ -127,7 +127,7 @@ def test_a_command_runs_from_the_skills_folder_in_its_workspace_with_its_files(s
     ws = call["workspace"]
     assert (ws.kind, ws.conversation_id, ws.bundle_id, ws.skill_name, ws.image_stack, ws.call_id) == (
         "skill", "conv-a", bundle_id, "pdf", "python-minimal", "")
-    assert call["argv"] == ["bash", "-lc", "python3 scripts/inspect.py /scratch/form.pdf"]
+    assert call["argv"] == ["bash", "--norc", "-c", "python3 scripts/inspect.py /scratch/form.pdf"]
     assert call["cwd"] == "/scratch/skills/pdf"
     placed = {f.path: f.content for f in call["input_files"]}
     assert placed["/scratch/skills/pdf/scripts/inspect.py"] == b"print('ok')\n"
@@ -248,7 +248,7 @@ def test_nothing_is_installed_at_run_time(skill, runs, monkeypatch) -> None:
     monkeypatch.setenv("MOTET_WORKSPACE_SHELL_BOOTSTRAP_ENABLED", "true")
     context()
     out = skill_shell.run({"command": "python3 scripts/inspect.py"})
-    assert calls[0]["argv"] == ["bash", "-lc", "python3 scripts/inspect.py"]
+    assert calls[0]["argv"] == ["bash", "--norc", "-c", "python3 scripts/inspect.py"]
     assert not any(f.path.endswith("requirements.txt") for f in calls[0]["input_files"])
     assert not {"requirements_path", "setup", "bootstrap"} & set(out["result"])
 

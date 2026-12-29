@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-25
 
 Description:
     Comprehensive tool command system for the Motet distributed framework.
@@ -148,6 +148,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from motet import motet
 from motet.core.commands.decorator import get_motet_context, MotetContext
@@ -166,7 +167,10 @@ from motet.core.commands.open_to import OpenTo
 from motet.core.tools.result_formatting import (
     RESULT_VIEW_KEY,
     TOOL_OUTCOME_KEY,
+    HISTORY_ERROR_CHARS,
+    HISTORY_RESULT_CHARS,
     format_tool_result_preview,
+    whole_result_text,
     result_view,
     tool_result_payload,
 )
@@ -191,7 +195,7 @@ def _error_result_text(result_value: Any) -> Optional[str]:
         return None
     if result_value.get("isError") is not True and result_value.get("status") != "error":
         return None
-    return format_tool_result_preview("", result_value, max_chars=500) or "error result"
+    return format_tool_result_preview("", result_value, max_chars=HISTORY_ERROR_CHARS) or "error result"
 
 
 def _failed_outcome(failure: Any) -> Dict[str, Any]:
@@ -445,6 +449,71 @@ def _persist_tool_invocation(
         task_id=motet.task_id,
         stored_id=store_result.get("id") if isinstance(store_result, dict) else None,
     )
+
+
+def _note_history_result(invocation: Any, result_value: Any, *, stack: Any, data: Any) -> None:
+    """Record what later turns' history can say of the result: all of it, or that it is cut.
+
+    A tool whose output may not be stored keeps its preview: nothing more of
+    its result goes into the history.
+    """
+    from motet.core.tools.presentation import dispatch_target_name
+
+    failed = invocation.status == ToolInvocationStatus.ERROR
+    whole = whole_result_text(result_value, max_chars=HISTORY_ERROR_CHARS if failed else HISTORY_RESULT_CHARS)
+    invocation.result_cut = whole is None
+    subject = dispatch_target_name(data.tool_name, data.parameters)
+    if whole is None and subject == "core.spawn_agents" and isinstance(result_value, dict):
+        # A preview spends itself on the task text, and a later turn needs the ids to ask a sub-agent for more.
+        # The tool's envelope, or core.tool_call's around it: the innermost payload holds the rows.
+        payload = result_value
+        while isinstance(payload.get("result"), dict):
+            payload = payload["result"]
+        rows = payload.get("results") or payload.get("started") or []
+        ids = [row.get("child_conversation_id") or row.get("conversation_id") for row in rows if isinstance(row, dict)]
+        invocation.sub_agent_ids = [str(cid) for cid in ids if cid] or None
+        invocation.artifact_id = invocation.artifact_id or payload.get("artifact_id")
+    if not _tool_artifact_denied(cfg=getattr(stack, "config", None), tool_name=subject):
+        invocation.result_whole = whole
+
+
+def record_awaited_result(motet: MotetContext, *, tool_call_id: str, result: Dict[str, Any]) -> None:
+    """Put the result a call got after its turn waited for an approval into the call's record.
+
+    The record was written when the wait began, and later turns' history is built from it. The turn has the
+    result already, so a record that cannot be read or written is logged and the turn goes on.
+    """
+    if not getattr(motet, "memory", None):
+        return
+    try:
+        _rewrite_awaited_record(motet, tool_call_id=tool_call_id, result=result)
+    except Exception as exc:
+        logger.warning("awaited_tool_result_not_recorded", tool_call_id=tool_call_id,
+                       conversation_id=getattr(motet, "conversation_id", None), error=str(exc),
+                       error_type=type(exc).__name__, exc_info=True)
+
+
+def _rewrite_awaited_record(motet: MotetContext, *, tool_call_id: str, result: Dict[str, Any]) -> None:
+    """``record_awaited_result``'s read, change and write of the call's record."""
+    rows = motet.memory.recall_conversation(
+        conversation_id=getattr(motet, "conversation_id", None), types=["tool_invocation"], limit=500)
+    found = next((row.metadata for row in rows or [] if (row.metadata or {}).get("tool_call_id") == tool_call_id), None)
+    if found is None:
+        logger.warning("awaited_tool_result_has_no_record", tool_call_id=tool_call_id,
+                       conversation_id=getattr(motet, "conversation_id", None))
+        return
+    invocation = ToolInvocation.model_validate(found)
+    error_text = _error_result_text(result)
+    invocation.status = ToolInvocationStatus.SUCCESS if error_text is None else ToolInvocationStatus.ERROR
+    invocation.error_summary = error_text[:500] if error_text else None
+    invocation.completed_at = datetime.now(timezone.utc)
+    call = SimpleNamespace(tool_name=invocation.tool_name, parameters=json.loads(invocation.arguments_json or "{}"))
+    invocation.artifact_id, _, _ = _store_checked(
+        stack=motet.stack, motet=motet, data=call, exec_result=result, tool_call_id=tool_call_id)
+    invocation.preview_observation = format_tool_result_preview(
+        invocation.tool_name, result, max_chars=HISTORY_RESULT_CHARS)
+    _note_history_result(invocation, result, stack=motet.stack, data=call)
+    _record_tool_invocation(stack=motet.stack, motet=motet, invocation=invocation)
 
 
 def _record_tool_invocation(
@@ -1102,8 +1171,10 @@ def tool_execution(data: ToolExecutionData) -> Dict[str, Any]:
 
             # Add preview observation for UI/debugging (capped, properly formatted)
             if isinstance(exec_result, dict):
-                preview = format_tool_result_preview(data.tool_name, result_value, max_chars=200)
+                preview = format_tool_result_preview(data.tool_name, result_value, max_chars=HISTORY_RESULT_CHARS)
                 invocation_obj.preview_observation = preview
+                if not exec_error and final_status != ToolInvocationStatus.AUTH_REQUIRED:
+                    _note_history_result(invocation_obj, result_value, stack=stack, data=data)
                 # ADR-0113: capture artifact-backed media (e.g. generated images) the
                 # tool produced so the transcript can resurface it on history replay.
                 invocation_obj.result_media = _extract_result_media(result_value)

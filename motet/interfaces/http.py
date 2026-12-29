@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 
 Description:
     FastAPI-based HTTP interface for the Motet distributed framework.
@@ -848,6 +848,27 @@ def create_app() -> FastAPI:
             return RedirectResponse("/chat", status_code=302, headers=vary)
         return JSONResponse({"name": "Motet API", "version": app.version}, headers=vary)
 
+    # Signed-out help: /help goes to the documentation and /llms.txt tells a program or an AI
+    # agent, which cannot read the JavaScript apps, what answers here and where to read.
+    from .api.shared.agent_guide import docs_address, llms_text
+    from .api.shared.public_url import public_base_url as _public_base_url
+
+    serves_manage = any(getattr(route, "path", None) == "/manage" for route in app.router.routes)
+
+    @app.get("/help", include_in_schema=False)
+    async def help_redirect():
+        return RedirectResponse(docs_address(get_config().docs_url), status_code=302)
+
+    @app.get("/llms.txt", include_in_schema=False)
+    async def llms_txt(request: Request):
+        body = llms_text(
+            base_url=_public_base_url(request),
+            docs_url=docs_address(get_config().docs_url),
+            serves_chat=serves_chat,
+            serves_manage=serves_manage,
+        )
+        return Response(body, media_type="text/markdown; charset=utf-8")
+
     # API v1 endpoints (ADR-0053). Load each router individually so one failure doesn't drop all.
     _API_V1_PACKAGE = "motet.interfaces.api.v1"
     _API_V1_ROUTERS = [
@@ -1237,6 +1258,10 @@ def create_app() -> FastAPI:
     # Session list/inspect/clear
 
 
+    # Outermost, so it is added last: what a deploy waits for before it stops this process.
+    from .api.shared.open_requests import OpenRequests
+
+    app.add_middleware(OpenRequests)
     return app
 
 

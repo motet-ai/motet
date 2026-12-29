@@ -5,14 +5,16 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-19
+Last Modified: 2026-12-26
 
 Description:
     Hosts report running seats on a build older than their own
     (``stale_seat_ids``); the registry reads them from fresh observations
     only, and roll a host's seats only once it lists no golden still to
     recut (a host that does not say waits). A pass replaces one worker per tenant by surge then drain (a
-    replacement that cannot start keeps the old worker),
+    replacement that cannot start keeps the old worker). A worker with commands running leaves routing and is
+    stopped by a later pass, once they ended or their time is up, beside one replacement and no more than the
+    fleet's limit; a bundle, media, device or workspace seat with commands running keeps serving until then. A pass
     drains and wakes bundle seats, drains media and
     device broker seats (each with its own kind's hibernate, not started
     again), releases an MCP server seat once its tenant has no command in
@@ -74,7 +76,7 @@ def _observe(reg: SeatRegistry, host: str, stale: List[str], *, age: float = 0.0
 
 @pytest.fixture
 def calls(monkeypatch: pytest.MonkeyPatch) -> Dict[str, List[Any]]:
-    seen: Dict[str, List[Any]] = {"ensure": [], "drain": [], "bundle": [], "stop": []}
+    seen: Dict[str, Any] = {"ensure": [], "drain": [], "bundle": [], "stop": [], "leave": [], "running": {}}
 
     def _ensure(tid: str, worker_id: str) -> Dict[str, Any]:
         seen["ensure"].append({"tenant_id": tid, "worker_id": worker_id})
@@ -88,7 +90,13 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> Dict[str, List[Any]]:
         seen["bundle"].append(seat_id)
         return {"success": True, "woken": True, "error": ""}
 
+    def _leave(tid: str, seat_id: str) -> int:
+        seen["leave"].append(seat_id)
+        return seen["running"].get(seat_id, 0)
+
     monkeypatch.setattr(roll, "ensure_replacement_worker", _ensure)
+    monkeypatch.setattr(tenant_mod, "leave_routing_for_roll", _leave)
+    monkeypatch.setattr(tenant_mod, "seat_commands", lambda tid, seat_id: seen["running"].get(seat_id, 0))
     monkeypatch.setattr(tenant_mod, "drain_worker_seat", _drain)
     monkeypatch.setattr(tenant_mod, "drain_and_rewake_bundle_seat", _bundle)
     monkeypatch.setattr(roll, "_quiet", lambda tid, reg: True)
@@ -166,6 +174,187 @@ def test_a_replacement_that_cannot_start_keeps_the_old_worker(registry: SeatRegi
     (done,) = roll.roll_pass()["tenants"]["acme"]
     assert done["action"] == "kept" and "no capacity" in done["error"]
     assert calls["drain"] == []
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Dict[str, float]:
+    """The roll's clock, moved by the test; the observations stay fresh on the real one."""
+    now = {"at": time.time()}
+    monkeypatch.setattr(roll.time, "time", lambda: now["at"])
+    return now
+
+
+def _pass(reg: SeatRegistry, stale: List[str], tenant: str = "acme") -> List[Dict[str, Any]]:
+    _observe(reg, "h1", stale)
+    return roll.roll_pass().get("tenants", {}).get(tenant, [])
+
+
+def test_a_busy_worker_leaves_routing_and_stops_once_its_commands_ended(
+        registry: SeatRegistry, calls: Dict[str, Any], clock: Dict[str, float]) -> None:
+    _seat(registry, "core_w1", "worker")
+    calls["running"]["core_w1"] = 2
+    (first,) = _pass(registry, ["core_w1"])
+    assert first["action"] == "waiting" and first["reason"] == "commands in flight: 2" and first["replacement"]
+    assert calls["leave"] == ["core_w1"] and calls["drain"] == []
+
+    clock["at"] += 200
+    (second,) = _pass(registry, ["core_w1"])  # another process may run this pass: what it knows is in the registry
+    assert second["action"] == "waiting" and calls["drain"] == []
+
+    calls["running"].clear()
+    (third,) = _pass(registry, ["core_w1"])
+    assert third["action"] == "replaced" and calls["drain"] == ["core_w1"]
+    assert len(calls["ensure"]) == 1  # one replacement for the whole wait
+
+
+def test_a_worker_whose_commands_never_end_is_stopped_at_the_limit(
+        registry: SeatRegistry, calls: Dict[str, Any], clock: Dict[str, float]) -> None:
+    _seat(registry, "core_w1", "worker")
+    calls["running"]["core_w1"] = 1
+    _pass(registry, ["core_w1"])
+    clock["at"] += roll.BUSY_WAIT_S - 1
+    assert _pass(registry, ["core_w1"])[0]["action"] == "waiting"
+    clock["at"] += 1
+    assert _pass(registry, ["core_w1"])[0]["action"] == "replaced"
+    assert calls["drain"] == ["core_w1"] and len(calls["ensure"]) == 1
+
+
+def test_a_worker_that_waits_does_not_hold_up_the_tenants_next_one(
+        registry: SeatRegistry, calls: Dict[str, Any]) -> None:
+    _seat(registry, "core_w1", "worker")
+    _seat(registry, "core_w2", "worker")
+    calls["running"]["core_w1"] = 1
+    stale = ["core_w1", "core_w2"]
+    assert [d["seat_id"] for d in _pass(registry, stale)] == ["core_w1"]  # one replacement started per pass
+    assert [(d["seat_id"], d["action"]) for d in _pass(registry, stale)] == [
+        ("core_w1", "waiting"), ("core_w2", "replaced")]
+    assert calls["drain"] == ["core_w2"] and len(calls["ensure"]) == 2
+
+
+def test_the_fleet_holds_only_so_many_waiting_workers(registry: SeatRegistry, calls: Dict[str, Any],
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each waits beside its replacement: the hosts must keep room for the tenants that wake."""
+    monkeypatch.setattr(roll, "MAX_WAITING_WORKERS", 2)
+    stale = [f"core_{t}" for t in "abc"]
+    for seat_id in stale:
+        _seat(registry, seat_id, "worker", tenant=seat_id[-1])
+        calls["running"][seat_id] = 1
+    _observe(registry, "h1", stale)
+    for _ in range(2):  # the same on the pass that finds them waiting
+        report = roll.roll_pass()
+        assert report["tenants"]["c"][0]["reason"] == "2 workers are already finishing their commands"
+        assert [e["tenant_id"] for e in calls["ensure"]] == ["a", "b"]
+    del calls["running"]["core_c"]  # an idle one takes no place: it is replaced in the pass
+    roll.roll_pass()
+    assert calls["drain"] == ["core_c"]
+    registry.record_discard("core_c")
+
+    _seat(registry, "core_c", "worker", tenant="c")
+    calls["running"]["core_c"] = 1
+    calls["ensure"].clear()
+    roll.roll_pass()
+    assert calls["ensure"] == []
+    del calls["running"]["core_a"]
+    roll.roll_pass()
+    registry.record_discard("core_a")
+    roll.roll_pass()
+    assert [e["tenant_id"] for e in calls["ensure"]] == ["c"]
+
+
+def test_a_worker_whose_drain_failed_is_tried_again_without_another_replacement(
+        registry: SeatRegistry, calls: Dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tenant_mod, "drain_worker_seat",
+                        lambda tid, seat_id: {"seat_id": seat_id, "success": False, "error": "quiesce timed out"})
+    _seat(registry, "core_w1", "worker")
+    for _ in range(2):
+        assert _pass(registry, ["core_w1"])[0]["error"] == "quiesce timed out"
+    assert len(calls["ensure"]) == 1
+
+
+def test_one_tenants_worker_that_fails_does_not_end_the_pass(registry: SeatRegistry, calls: Dict[str, Any],
+                                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    def _leave(tid: str, seat_id: str) -> int:
+        if tid == "acme":
+            raise RuntimeError("the tenant's lock is held")
+        return 0
+
+    monkeypatch.setattr(tenant_mod, "leave_routing_for_roll", _leave)
+    _seat(registry, "core_w1", "worker")
+    _seat(registry, "core_z1", "worker", tenant="zed")
+    _observe(registry, "h1", ["core_w1", "core_z1"])
+    report = roll.roll_pass()
+    assert report["tenants"]["acme"][0]["action"] == "kept" and calls["drain"] == ["core_z1"]
+
+
+@pytest.mark.parametrize("role", ["bundle", "media", "device_broker"])
+def test_a_side_seat_with_commands_running_keeps_serving_until_they_end(
+        registry: SeatRegistry, calls: Dict[str, Any], clock: Dict[str, float], monkeypatch: pytest.MonkeyPatch,
+        role: str) -> None:
+    """Nothing stands in for it: it stays in routing, so its callers are not made to wait too."""
+    monkeypatch.setattr(tenant_mod, "drain_side_seat",
+                        lambda kind, tid, seat_id: calls["bundle"].append(seat_id) or {"success": True, "error": ""})
+    _seat(registry, "side_1", role)
+    calls["running"]["side_1"] = 1
+    assert _pass(registry, ["side_1"])[0]["action"] == "waiting"
+    assert calls["bundle"] == [] and calls["leave"] == []
+    clock["at"] += roll.BUSY_WAIT_S
+    assert _pass(registry, ["side_1"])[0]["action"] in ("replaced", "released")
+    assert calls["bundle"] == ["side_1"]
+
+
+def test_a_workspace_is_released_when_its_tenant_is_quiet_or_its_time_is_up(
+        registry: SeatRegistry, calls: Dict[str, Any], clock: Dict[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
+    """dev-ovh 2026-12-26: a release ends the call a workspace runs at once; its caller gets an error."""
+    released: List[str] = []
+    monkeypatch.setattr(tenant_mod, "release_workspace_seat",
+                        lambda **kw: released.append(kw["seat_id"]) or {"success": True})
+    monkeypatch.setattr(roll, "_quiet", lambda tid, reg: tid == "zed")
+    _seat(registry, "workspace_1", "workspace")
+    _seat(registry, "workspace_2", "workspace", tenant="zed")
+    assert _pass(registry, ["workspace_1", "workspace_2"])[0]["action"] == "waiting"
+    assert released == ["workspace_2"]
+    clock["at"] += roll.BUSY_WAIT_S
+    assert _pass(registry, ["workspace_1"])[0]["action"] == "released"
+    assert released == ["workspace_2", "workspace_1"]
+
+
+def test_a_wait_belongs_to_the_seats_run(registry: SeatRegistry) -> None:
+    """A bundle seat keeps its id across a restart: its next run does not inherit an old wait."""
+    _seat(registry, "bundle_1", "bundle")
+    first = registry.get("bundle_1")
+    assert registry.begin_roll_wait(first, 100.0) == 100.0 and registry.begin_roll_wait(first, 200.0) == 100.0
+    time.sleep(0.001)
+    _seat(registry, "bundle_1", "bundle")
+    second = registry.get("bundle_1")
+    assert registry.roll_waits([second]) == {} and registry.begin_roll_wait(second, 300.0) == 300.0
+
+
+def test_leaving_routing_is_asked_again_only_when_the_row_went_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A heartbeat that read the row before the change writes the old state back; a pass puts it right."""
+    from types import SimpleNamespace
+
+    row = SimpleNamespace(state="ready", active_commands=3)
+    left: List[str] = []
+
+    class _Readiness:
+        def get_worker_info(self, seat_id: str, tenant_id: str) -> Any:
+            return row
+
+        def get_worker_active_commands(self, seat_id: str, tenant_id: str) -> int:
+            return row.active_commands
+
+    def _leave(tid: str, ids: List[str], reason: str) -> None:
+        left.extend(ids)
+        row.state = "terminating"
+
+    monkeypatch.setattr("motet.core.distributed.worker_readiness.get_readiness_service", _Readiness)
+    monkeypatch.setattr(tenant_mod, "_TenantSeatLock", _NoLock)
+    monkeypatch.setattr(tenant_mod, "_leave_routing", _leave)
+    assert [tenant_mod.leave_routing_for_roll("acme", "core_w1") for _ in range(2)] == [3, 3]
+    assert left == ["core_w1"]
+    row.state = "accepting"
+    tenant_mod.leave_routing_for_roll("acme", "core_w1")
+    assert left == ["core_w1", "core_w1"]
 
 
 def test_a_seat_whose_role_has_no_guest_runtime_is_stopped(registry: SeatRegistry, calls: Dict[str, List[Any]],

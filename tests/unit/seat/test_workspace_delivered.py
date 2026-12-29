@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-25
 
 Description:
     A skill's own secret with ``delivery: env | file`` is given to one
@@ -26,7 +26,7 @@ Description:
 Dependencies:
     - motet.core.seat.workspace_server: WorkspaceLinkServer, plain_launcher, plain_env
     - motet_sdk.process.delivered: DeliveredFiles with a test directory taken as memory
-    - motet.core.seat.workspace_gate: WorkspaceGate.take_credentials
+    - motet.core.seat.workspace_gate: WorkspaceGate.relayed
 
 Usage:
     pytest tests/unit/seat/test_workspace_delivered.py -q
@@ -283,8 +283,8 @@ def test_the_gate_passes_delivered_on_only_over_its_proven_link(tmp_path: Path) 
 
     gate = WorkspaceGate({"mode": "hosts", "hosts": ["api.example.com"]}, secret="s3", net_dir=str(tmp_path))
     open_gate = WorkspaceGate({"mode": "hosts", "hosts": ["api.example.com"]}, net_dir=str(tmp_path))
-    good = json.loads(gate.take_credentials(json.dumps({"type": "exec", "delivered": [DB]}).encode()))
-    bad = json.loads(open_gate.take_credentials(json.dumps({"type": "exec", "delivered": [DB]}).encode()))
+    good = json.loads(gate.relayed(json.dumps({"type": "exec", "delivered": [DB]}).encode())[0])
+    bad = json.loads(open_gate.relayed(json.dumps({"type": "exec", "delivered": [DB]}).encode())[0])
     assert good["delivered"] == [DB]  # the one value that reaches the workspace: its scripts receive it by design
     assert "delivered" not in bad
     assert os.listdir(tmp_path) in ([], ["egress.sock"])  # the gate writes nothing of it

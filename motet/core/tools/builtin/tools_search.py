@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-20
+Last Modified: 2026-12-28
 
 Description:
     Tools search builtin for the Motet distributed framework.
@@ -77,6 +77,10 @@ Notes:
       matches the turn's list (filesystem skills included)
     - Defaults ``include_schema=True`` for progressive disclosure
     - Omits tools/workflows excluded by the agent's ToolFilter
+    - A device tool the person has no connected device for is not returned;
+      the first one a search would have found stays as its name,
+      ``unavailable`` and a note that says how the person connects a device
+      (``motet.core.devices.presence.note_unoffered``)
     - The description says to search first for any tool not in the tool
       list, including one the user names, because catalog names are
       namespaced; without that, small models pass the user's short name
@@ -548,6 +552,7 @@ def _semantic_search(
             filter_meta,
         ),
         motet,
+        note_device=True,
     )
     workflow_items = filter_described_tools(
         _enrich_hits(
@@ -581,7 +586,7 @@ def _lexical_search(
     if params.include_workflows:
         items.extend(workflow_entries_by_name().values())
 
-    items = drop_tools_not_offered_to_user(filter_described_tools(items, filter_meta), motet)
+    items = drop_tools_not_offered_to_user(filter_described_tools(items, filter_meta), motet, note_device=True)
     tools: List[Dict[str, Any]] = []
     workflows: List[Dict[str, Any]] = []
     for it in items:

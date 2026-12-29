@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-17
+Last Modified: 2026-12-24
 
 Description:
     Every platform member serves at once. Each has its own worker id and
@@ -59,7 +59,14 @@ Usage:
     block_ms = member.read_block_ms(2000)  # before each stream read
     member.release()                       # graceful shutdown
 
+    # In a platform container: is this container's member ready?
+    # Exits 0 and prints ``PLATFORM_MEMBER_READY <member>``, else 1 and why.
+    python -m motet.core.workers.platform_member
+
 Notes:
+    - A member is ready once its own status row is fresh and reports every
+      platform command (``commands_ok``). The row is written from the
+      member's event loop, under the container's host name.
     - ``MOTET_PLATFORM_LEASE_TTL_SECONDS`` (default 6) sets the lease; it is
       renewed every quarter of it, and reads stop 1.5 s before it could lapse.
     - Lease loss exits with code 75 (``LEASE_LOST_EXIT_CODE``).
@@ -80,6 +87,7 @@ import asyncio
 import json
 import os
 import socket
+import sys
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -101,6 +109,8 @@ MEMBER_LEASE_PREFIX = scoped_lock_key(None, "member:")
 JOB_LOCK_PREFIX = scoped_lock_key(None, "job:")
 LOCK_CLIENT_ID = "platform_member"
 LEASE_LOST_EXIT_CODE = 75
+# Starts the line ``main`` prints for a ready member; a restart waits for it.
+READY_MARKER = "PLATFORM_MEMBER_READY"
 DEFAULT_LEASE_TTL_S = 6
 SAFETY_S = 1.5
 STATUS_EVERY_S = 2.0
@@ -468,6 +478,44 @@ def platform_status(client: Any = None, *, now: Optional[float] = None) -> Dict[
     }
 
 
+def ready_member(status: Dict[str, Any], host: str) -> Optional[str]:
+    """The member of ``host`` that ``status`` (``platform_status``) shows ready, or None.
+
+    Ready: a heartbeat fresher than ``STALE_HEARTBEAT_S`` and a platform
+    command check that passed (``commands_ok``). ``host`` is a member name's
+    first part, so another container's row, the replaced one's included,
+    never counts.
+    """
+    for row in status.get("members") or []:
+        name = str(row.get("member") or "")
+        if (name.startswith(f"{host}-") and row.get("commands_ok") is True
+                and row["heartbeat_age_seconds"] <= STALE_HEARTBEAT_S):
+            return name
+    return None
+
+
+def main() -> int:
+    """Say whether this container's platform member is ready: exit 0 and the ready line, else 1 and why."""
+    host = socket.gethostname()
+    status = platform_status()
+    member = ready_member(status, host)
+    if member:
+        print(f"{READY_MARKER} {member}")
+        return 0
+    mine = [row for row in status.get("members") or [] if str(row.get("member") or "").startswith(f"{host}-")]
+    missing = sorted({c for row in mine for c in (row.get("missing_commands") or [])})
+    if status.get("error"):
+        why = f"the status rows could not be read: {status['error']}"
+    elif missing:
+        why = f"platform commands missing: {', '.join(missing)}"
+    elif mine:
+        why = "its status row is stale or has no passed command check yet"
+    else:
+        why = "no status row of this container yet"
+    print(f"platform member of {host} is not ready: {why}")
+    return 1
+
+
 def platform_streams(client: Any = None) -> List[Dict[str, Any]]:
     """Per platform role stream: entries no member has read yet (``lag``) and those delivered, not acknowledged (``pending``)."""
     from motet.core.workers.platform_lanes import role_streams
@@ -499,4 +547,9 @@ def platform_members_lacking(command_type: str, status: Dict[str, Any]) -> Optio
 __all__ = [
     "LEASE_LOST_EXIT_CODE", "LOST_MEMBER_DETAIL", "MEMBER_LEASE_PREFIX", "MEMBERS_KEY", "PlatformMember",
     "STALE_HEARTBEAT_S", "lease_ttl_seconds", "platform_members_lacking", "platform_status", "member_lock_holder",
+    "READY_MARKER", "ready_member",
 ]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

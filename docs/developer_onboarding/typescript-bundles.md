@@ -126,4 +126,4 @@ motet bundle check .
 motet bundle run remember . --data '{"order_id": "A1"}'
 ```
 
-**Versions.** Publish freezes the release's `@motet/sdk` into the bundle's image: an installed version keeps the SDK, and the interface version, it was published with. Your `@motet/sdk` range must include the release's version (`^0.6.0` for this one), or the build fails and says which to ask for. Node's own patch and minor releases reach installed bundles with the platform's images.
+**Versions.** Publish freezes the release's `@motet/sdk` into the bundle's image: an installed version keeps the SDK, and the interface version, it was published with. Your `@motet/sdk` range must include the release's version (`^0.7.0` for this one), or the build fails and says which to ask for. Node's own patch and minor releases reach installed bundles with the platform's images.

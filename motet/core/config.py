@@ -286,6 +286,7 @@ class Config(BaseSettings):
     tenant_enforce_memory_filter: bool = False
     tenant_enforce_trace_filter: bool = False
     require_auth_for_ops_endpoints: bool = False  # gate /metrics behind auth
+    docs_url: str = "https://docs.motet.dev"  # where the sign-in page's Docs link, /help and /llms.txt point
     cors_allowed_origins: str = ""  # comma-separated origins; empty = same-origin only
     cors_allow_credentials: bool = False
     cors_allowed_methods: str = "GET,POST,PUT,DELETE,OPTIONS,PATCH"

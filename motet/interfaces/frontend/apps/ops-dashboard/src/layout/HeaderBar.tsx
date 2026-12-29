@@ -5,14 +5,15 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-10-29
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Header using Ant Design Layout.Header with Motet mark, Administration
  *     label, the role-shaped organization / project controls
  *     (ScopeSelector), theme toggle, a help menu (API reference and
  *     Documentation) and the user menu. The user control shows display
- *     name plus organization. Someone without an administrator role (an
+ *     name plus organization, and its menu links to Chat Explorer in the
+ *     tab's organization. Someone without an administrator role (an
  *     approver or reviewer) gets no organization or project control.
  */
 import { Layout, Space, Button, Dropdown, Flex, Typography } from "antd";
@@ -25,9 +26,11 @@ import {
   QuestionCircleOutlined,
   ApiOutlined,
   BookOutlined,
+  MessageOutlined,
 } from "@ant-design/icons";
 import {
   formatSignedInAs,
+  organizationBasePath,
   organizationMenuItems,
   UserIdentityLabel,
   type Authority,
@@ -86,6 +89,11 @@ export function HeaderBar({
     },
     { type: "divider" as const },
     ...organizationMenuItems(organizations, userTenantId),
+    {
+      key: "chat",
+      icon: <MessageOutlined />,
+      label: <a href={organizationBasePath("/chat", userTenantId || "")}>Chat</a>,
+    },
     {
       key: "settings",
       icon: <SettingOutlined />,

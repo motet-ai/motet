@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     ``core.ask_agent``: an agent gives a finished sub-agent of its
@@ -254,10 +254,7 @@ def _ask_and_wait(motet: Any, params: Params, row: Dict[str, Any], ask_id: str, 
     answer = asks.answer_of(results[0] if results else {"_error": True, "message": "The turn there did not finish."})
     if answer.status == "waiting":
         return _wait_for_their_approval(motet, target, ask_id, title, answer)
-    data = {"conversation_id": target, "title": title, "answer": answer.text}
-    envelope = ok(data) if answer.status == "success" else err(answer.text, meta={"conversation_id": target})
-    envelope["text"] = asks.answer_notice(title, target, answer)
-    return envelope
+    return asks.answer_envelope(title, target, answer)
 
 
 def _wait_for_their_approval(motet: Any, target: str, ask_id: str, title: str, answer: Any) -> Dict[str, Any]:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     REST API endpoints for cost tracking, budget management, and usage analytics.
@@ -14,6 +14,9 @@ Description:
     reaching it within about 30 seconds); budget usage comes from the
     counters seats keep in Valkey. Endpoints:
     - Cost summary endpoints (daily, by principal, per conversation)
+    - Spend per person over a range of UTC days (``/people``), narrowed to
+      one identity provider's people or one person, paged: what an
+      application's backend reads to see what each of its users cost
     - Usage summary with seat time and held workspace storage beside
       tokens; seat time per day and role, and the storage parked
       workspaces held per day (``/seats``), from the seat usage and
@@ -45,6 +48,9 @@ Usage:
     # Seat-hours and GiB-hours per day and role, last 7 days
     GET /api/v1/cost/seats?days=7
 
+    # What each person an identity provider signed in cost in December
+    GET /api/v1/cost/people?from=2026-12-01&to=2026-12-31&provider=portal
+
 Notes:
     - All endpoints require authentication
     - Costs are scoped to tenant from JWT
@@ -63,8 +69,13 @@ Notes:
       ``no_limit`` when the tenant has set neither limit
     - Responses that name principals by id carry ``principals``: the name
       and email the principal directory holds for each
+    - ``/people`` reads one organization, at most 31 days a call, ordered
+      by person id; ``next_cursor`` is the last id of a full page. A
+      service account with the scope ``cost`` reaches the reads here and
+      nothing else
 """
 
+import base64
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -195,6 +206,67 @@ class DailyCostSummaryByPrincipal(BaseModel):
         ),
         json_schema_extra={"example": ["acme", "demo", "platform"]},
     )
+
+
+class PersonCost(BaseModel):
+    """What one person's model calls cost over the days asked for."""
+
+    principal_id: str = Field(..., description="The person's id; 'anonymous' sums calls made without one",
+                              json_schema_extra={"example": "idp:portal:user-8841"})
+    cost_usd: float = Field(..., description="Estimated USD of their priced calls",
+                            json_schema_extra={"example": 1.42})
+    requests: int = Field(..., description="Model calls they caused", json_schema_extra={"example": 37})
+    unpriced_requests: int = Field(..., description="Of those, calls with no price: counted, not in cost_usd",
+                                   json_schema_extra={"example": 0})
+    total_tokens: int = Field(..., description="Tokens of their calls, prompt and output",
+                              json_schema_extra={"example": 182340})
+
+
+class PeopleCostResponse(BaseModel):
+    """Spend per person over a range of UTC days, one page of people and the totals of everyone matched."""
+
+    tenant_id: str = Field(..., description="The organization", json_schema_extra={"example": "acme"})
+    from_date: str = Field(..., alias="from", description="First UTC day counted (YYYY-MM-DD)",
+                           json_schema_extra={"example": "2026-12-01"})
+    to_date: str = Field(..., alias="to", description="Last UTC day counted (YYYY-MM-DD), to 24:00 UTC",
+                         json_schema_extra={"example": "2026-12-31"})
+    people: List[PersonCost] = Field(..., description="This page's people, by id")
+    total_people: int = Field(..., description="People matched, on every page", json_schema_extra={"example": 212})
+    total_cost_usd: float = Field(..., description="Their cost together", json_schema_extra={"example": 96.4})
+    total_requests: int = Field(..., description="Their model calls together", json_schema_extra={"example": 5210})
+    total_tokens: int = Field(..., description="Their tokens together", json_schema_extra={"example": 20114000})
+    next_cursor: Optional[str] = Field(None, description="Pass as cursor for the next page; null on the last page",
+                                       json_schema_extra={"example": "aWRwOnBvcnRhbDp1c2VyLTg4NDE"})
+
+    model_config = {"populate_by_name": True}
+
+
+MAX_PEOPLE_COST_DAYS = 31
+MAX_PEOPLE_COST_PAGE = 500
+
+
+def _utc_day(value: Optional[str], name: str, default: str) -> str:
+    """``value`` as a YYYY-MM-DD day (``default`` when left out); 400 when it is not one."""
+    if not value:
+        return default
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{name} must be a day as YYYY-MM-DD")
+
+
+def _people_cursor(principal_id: str) -> str:
+    return base64.urlsafe_b64encode(principal_id.encode()).decode().rstrip("=")
+
+
+def _people_position(cursor: Optional[str]) -> Optional[str]:
+    """The person id a cursor stands for; 400 when it is not one this route gave."""
+    if not cursor:
+        return None
+    try:
+        return base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="cursor is not one this route returned")
 
 
 class BudgetConfig(BaseModel):
@@ -654,6 +726,85 @@ async def get_cost_summary_by_principal(
             status_code=500,
             detail=f"Failed to get cost summary by principal: {str(e)}",
         )
+
+
+@router.get(
+    "/people",
+    response_model=PeopleCostResponse,
+    response_model_by_alias=True,
+    summary="Get spend per person over a range of days",
+    description=(
+        "What each person's model calls cost from one UTC day to another (both included, 31 days at most), "
+        "for one identity provider's people, one person, or everyone in the organization. Ordered by person "
+        "id, paged with cursor; the totals cover everyone matched."
+    ),
+    responses={
+        200: {"description": "A page of people and the totals"},
+        400: {"description": "A date, range, provider id or cursor that is not valid"},
+        401: {"description": "Not authenticated"},
+        403: {"description": "Not authorized to read another tenant's costs"},
+        500: {"description": "The cost record could not be read"},
+    },
+)
+async def get_people_cost(
+    from_date: Optional[str] = Query(None, alias="from", description="First UTC day (YYYY-MM-DD); today when omitted",
+                                     json_schema_extra={"example": "2026-12-01"}),
+    to_date: Optional[str] = Query(None, alias="to", description="Last UTC day (YYYY-MM-DD); the first day when omitted",
+                                   json_schema_extra={"example": "2026-12-31"}),
+    provider: Optional[str] = Query(None, description="Only the people this identity provider signed in",
+                                    json_schema_extra={"example": "portal"}),
+    principal_id: Optional[str] = Query(None, description="Only this person", max_length=512,
+                                        json_schema_extra={"example": "idp:portal:user-8841"}),
+    limit: int = Query(100, ge=1, le=MAX_PEOPLE_COST_PAGE, description="People a page"),
+    cursor: Optional[str] = Query(None, description="next_cursor of the previous page", max_length=1024),
+    tenant_id: Optional[str] = Query(None, description="Organization (defaults to the caller's; another needs the platform role)",
+                                     json_schema_extra={"example": "acme"}),
+    principal: Principal = Depends(get_authenticated_principal),
+) -> PeopleCostResponse:
+    """Spend, model calls and tokens per person over a range of UTC days.
+
+    An application's backend reads what each of its users cost with ``provider`` set to its identity provider.
+    A person appears once they have made a model call in the range; the record trails a call by a few seconds.
+    """
+    from ....core.security.identity_providers import PROVIDER_ID_PATTERN
+
+    tid = require_tenant_access(principal, tenant_id)
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    first = _utc_day(from_date, "from", today)
+    last = _utc_day(to_date, "to", first)
+    days = (datetime.strptime(last, "%Y-%m-%d") - datetime.strptime(first, "%Y-%m-%d")).days + 1
+    if days < 1:
+        raise HTTPException(status_code=400, detail="to must not be before from")
+    if days > MAX_PEOPLE_COST_DAYS:
+        raise HTTPException(status_code=400, detail=f"A call covers {MAX_PEOPLE_COST_DAYS} days at most; this one asks for {days}")
+    if provider is not None and not PROVIDER_ID_PATTERN.fullmatch(provider):
+        raise HTTPException(status_code=400, detail="provider must be an identity provider's id (a-z, 0-9 and '-')")
+    after = _people_position(cursor)
+    try:
+        import asyncio
+
+        from ....core.cost import get_cost_tracking_service
+
+        found = await asyncio.to_thread(
+            get_cost_tracking_service().get_people_spend, tid, first, last, provider=provider,
+            principal_id=principal_id, after=after, limit=limit + 1)
+    except Exception as e:
+        logger.error("cost_people_endpoint_failed", tenant_id=tid, error=str(e), error_type=type(e).__name__,
+                     exc_info=True)
+        raise HTTPException(status_code=500, detail="The cost record could not be read")
+    rows, totals = found["people"], found["totals"]
+    page = rows[:limit]
+    return PeopleCostResponse.model_validate(dict(
+        tenant_id=tid,
+        from_date=first,
+        to_date=last,
+        people=[PersonCost(**row) for row in page],
+        total_people=totals["people"],
+        total_cost_usd=totals["cost_usd"],
+        total_requests=totals["requests"],
+        total_tokens=totals["total_tokens"],
+        next_cursor=_people_cursor(page[-1]["principal_id"]) if len(rows) > limit and page else None,
+    ))
 
 
 @router.get(

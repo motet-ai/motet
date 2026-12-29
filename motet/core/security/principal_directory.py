@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-28
 
 Description:
     The audit and cost records name a person by principal id (the identity
@@ -29,6 +29,9 @@ Description:
     - A person one of the organization's identity providers signed in has
       a row that names the provider (``provider``) and no email; ``lookup``
       and ``search`` find them, ``people`` leaves them out.
+    - ``PrincipalDirectory.provider_people`` lists the people one identity
+      provider signed in, most recently seen first, a page at a time, and
+      ``provider_people_count`` counts them.
 
 Dependencies:
     - motet.core.records.catalog: the catalog pool (``MOTET_CATALOG_DATABASE_URL``)
@@ -41,6 +44,8 @@ Usage:
     names["2e42ed13-…"].email                  # "admin@acme.localhost"
     people = get_principal_directory().search(["acme"], "acme", limit=20)
     members = get_principal_directory().people("acme")   # [PrincipalEntry(..., roles=("tenant-admin",), kind="person")]
+    page = get_principal_directory().provider_people("acme", "portal", limit=50)
+    older = get_principal_directory().provider_people("acme", "portal", before=(page[-1].last_seen_at, page[-1].principal_id))
 
 Notes:
     - Only processes with ``MOTET_CATALOG_DATABASE_URL`` record anyone (the
@@ -54,6 +59,9 @@ Notes:
     - An empty name or email from the identity provider does not erase a
       known one.
     - Deleting a tenant deletes its rows (``tenant_purge``).
+    - A provider's people are read through the partial index
+      ``principals_provider_seen`` (tenant, provider, last seen), so a page
+      costs the same however many people the provider has.
 """
 
 from __future__ import annotations
@@ -78,6 +86,7 @@ NOTE_INTERVAL_SECONDS = 300.0
 MAX_LOOKUP_IDS = 500
 MAX_SEARCH_RESULTS = 100
 MAX_PEOPLE = 1000
+MAX_PROVIDER_PEOPLE_PAGE = 200
 PERSON = "person"
 _RECENT_MAX = 10_000
 
@@ -166,6 +175,13 @@ class PrincipalDirectory:
     def people(self, tenant_id: str, *, limit: int = MAX_PEOPLE) -> List[PrincipalEntry]:
         raise NotImplementedError
 
+    def provider_people(self, tenant_id: str, provider: str, *, limit: int = 50,
+                        before: Optional[Tuple[datetime, str]] = None) -> List[PrincipalEntry]:
+        raise NotImplementedError
+
+    def provider_people_count(self, tenant_id: str, provider: str) -> int:
+        raise NotImplementedError
+
 
 class PostgresPrincipalDirectory(CatalogTable, PrincipalDirectory):
     """``catalog.principals`` through the catalog login."""
@@ -225,6 +241,40 @@ class PostgresPrincipalDirectory(CatalogTable, PrincipalDirectory):
             return [_row(values) for values in cur.fetchall()]
 
         return self.pool.run("principal_people", _fn)
+
+    def provider_people(self, tenant_id: str, provider: str, *, limit: int = 50,
+                        before: Optional[Tuple[datetime, str]] = None) -> List[PrincipalEntry]:
+        """The people ``provider`` signed in to the tenant, most recently seen first; at most ``limit``.
+
+        ``before`` is the (last seen, id) of the last entry of the previous page: the page starts after it.
+        """
+        if not provider:
+            return []
+        clause = ""
+        params: List[Any] = [tenant_id, provider]
+        if before is not None:
+            clause = " AND (last_seen_at, principal_id) < (%s, %s)"
+            params.extend([before[0], before[1]])
+        params.append(max(1, min(int(limit), MAX_PROVIDER_PEOPLE_PAGE)))
+
+        def _fn(cur: Any) -> List[PrincipalEntry]:
+            cur.execute(f"SELECT {_COLUMNS} FROM {TABLE} WHERE tenant_id = %s AND provider = %s{clause} "
+                        "ORDER BY last_seen_at DESC, principal_id DESC LIMIT %s", params)
+            return [_row(values) for values in cur.fetchall()]
+
+        return self.pool.run("principal_provider_people", _fn)
+
+    def provider_people_count(self, tenant_id: str, provider: str) -> int:
+        """How many people ``provider`` has signed in to the tenant."""
+        if not provider:
+            return 0
+
+        def _fn(cur: Any) -> int:
+            cur.execute(f"SELECT count(*) FROM {TABLE} WHERE tenant_id = %s AND provider = %s", [tenant_id, provider])
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+
+        return self.pool.run("principal_provider_people_count", _fn)
 
 
 directory_slot: RecordSlot[PrincipalDirectory] = RecordSlot(PostgresPrincipalDirectory)
@@ -309,7 +359,7 @@ def reset_recent() -> None:
 
 
 __all__ = [
-    "MAX_LOOKUP_IDS", "MAX_PEOPLE", "NOTE_INTERVAL_SECONDS", "PERSON", "PostgresPrincipalDirectory",
+    "MAX_LOOKUP_IDS", "MAX_PEOPLE", "MAX_PROVIDER_PEOPLE_PAGE", "NOTE_INTERVAL_SECONDS", "PERSON", "PostgresPrincipalDirectory",
     "PrincipalDirectory", "PrincipalEntry", "PrincipalNote", "TABLE", "directory_enabled", "due_note",
     "get_principal_directory", "note_seen", "principal_kind", "principal_label", "reset_recent",
     "set_principal_directory", "write_note",

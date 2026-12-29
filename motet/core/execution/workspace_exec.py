@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-24
 
 Description:
     The one route every exec call takes. A workspace is a seat (a
@@ -120,7 +120,7 @@ Usage:
     window = read_file_lines(workspace, "/scratch/app.py", offset=1, limit=200, max_bytes=48_000)
     png = read_file(workspace, "/scratch/chart.png")
     edit_file(workspace, "/scratch/app.py", "DEBUG = True", "DEBUG = False")
-    run_process(workspace, {"action": "start", "name": "web", "argv": ["bash", "-lc", "npm run dev"],
+    run_process(workspace, {"action": "start", "name": "web", "argv": ["bash", "--norc", "-c", "npm run dev"],
                             "cwd": "/scratch/app", "ready_port": 5173})
     run_preview(workspace, {"action": "open", "id": "abcd...", "process": "web", "port": 5173})
     reset(workspace)
@@ -129,7 +129,7 @@ Usage:
 Notes:
     - Motet code that runs a fixed program passes its own argv, so no shell
       reads its arguments; the model-facing shells pass
-      ``["bash", "-lc", command]``.
+      ``["bash", "--norc", "-c", command]``.
     - ``outputs`` is None when the command did not succeed (or nothing was
       asked for); each read output is ``(path, bytes, None)`` or
       ``(path, None, reason)``.
@@ -151,8 +151,8 @@ Notes:
       parentage (``lineage.spawn_parent_conversation_id``); a parentage
       that cannot be read refuses the call rather than give the child a
       workspace of its own. A child cannot reset the workspace it shares.
-      Requests from siblings that reach one workspace at once take turns
-      on the seat's link.
+      Their commands take turns in the workspace; a file or process request
+      does not wait for another agent's command.
 """
 
 from __future__ import annotations

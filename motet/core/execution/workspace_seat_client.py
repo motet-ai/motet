@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-26
 
 Description:
     A workspace is a seat: a Firecracker microVM or a Docker container
@@ -30,6 +30,12 @@ Description:
     ``discard_conversation_workspaces`` discards all of a deleted
     conversation's.
 
+    Turns: every request names its lane (``request_turn``: the agent's
+    conversation, or one background call) so the workspace knows what it
+    waits for, and an ``exec`` carries what is left of the calling
+    command's time limit (``limit_s``), past which the workspace does not
+    run it.
+
     Wire: the link's proof first, a TLS 1.3 handshake keyed on the seat's
     per-life secret (``motet.core.seat.link.open_owner_link``), and inside
     it a JSON header line, then files as frames, in both directions.
@@ -44,11 +50,12 @@ Description:
     Exec::
 
         -> {"type": "exec", "argv", "cwd", "timeout", "env",
-            "max_output_bytes", "network"?, "upstreams"?,
+            "max_output_bytes", "network"?, "upstreams"?, "lane"?, "limit_s"?,
             "intercepts"?: {"authority", "credentials", "hold", "refresh"?}, "correlation_id"}
            file frames..., {"type": "run"}
         <- {"type": "result", "exit_code", "stdout", "stderr", "timed_out",
-            "stdout_truncated", "stderr_truncated",
+            "stdout_truncated", "stderr_truncated", "waited_s", "waited_own_s",
+            "stopped_at_call_limit"?: true,
             "killed"?: {"for": "memory" | "disk", "note", ...},
             "network_refused"?: [{"host", "port", "reason"}, ...],
             "credential_rejected"?: [entry ids],
@@ -76,7 +83,7 @@ Description:
         <- {"type": "result", "process": {...}, "ready", "ready_note", "output"?}, {"type": "done"}
 
         -> {"type": "process", "action": "list" | "read" | "write" | "stop", "name"?, "offset"?,
-            "wait_seconds"?, "text"?, "close"?, "grace_seconds"?}, {"type": "run"}
+            "wait_seconds"?, "until_exit"?, "text"?, "close"?, "grace_seconds"?}, {"type": "run"}
         <- {"type": "result", "processes" | "process", "output"?: {"text", "offset", "next_offset",
             "skipped"}, "offset"?}, {"type": "done"}
 
@@ -185,6 +192,7 @@ from typing import Any, Dict, Iterator, List, Optional, Protocol, Sequence, Tupl
 import structlog
 
 from motet.core.distributed.seats.workspace_usage import note_usage, parse_scratch
+from motet.core.seat.workspace_server import LANE_KEY, LIMIT_KEY
 from motet.core.utils.async_helpers import run_blocking_io
 from motet.core.workers.concurrency_primitives import WorkerLock
 from motet.core.workers.sync_portal import has_command_portal, portal_await
@@ -479,13 +487,16 @@ class OutputSink(Protocol):
 
 def _exchange(
     link: Dict[str, Any], header: Dict[str, Any], files: Sequence[ExecutionInputFile], *, timeout_s: float,
-    on_output: Optional[OutputSink] = None, deadline_s: Optional[float] = None,
+    on_output: Optional[OutputSink] = None, deadline_s: Optional[float] = None, until: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     """Header, input frames, ``run``; then any ``output`` lines, the answer line and the output frames up to ``done``.
 
     ``timeout_s`` bounds each read. ``deadline_s``, when given, bounds the
     whole exchange from the connect on: a seat that keeps sending
     ``waiting`` or ``output`` lines past it gets ``TimeoutError``.
+    ``until`` (``time.monotonic``) is when the calling command's time limit
+    ends: the header says what is left of it as it is sent (``limit_s``),
+    so a slow start of the workspace is not added to it.
 
     The link's proof comes first: only a link that names ``proof:
     "tls-psk"`` and holds a secret is dialled (``LinkUnproven`` before any
@@ -524,7 +535,8 @@ def _exchange(
         try:
             sock.settimeout(timeout_s)
             wire = _Link(sock)
-            sock.sendall(encode_header(header))
+            limit = {} if until is None else {LIMIT_KEY: round(until - time.monotonic(), 2)}
+            sock.sendall(encode_header({**header, **limit}))
             for item in files:
                 wire.send_file(item)
             wire.send_line({"type": "run"})
@@ -571,7 +583,7 @@ class LinkUnproven(LinkUnreachable):
 
 def _linked_exchange(
     resolve: Dict[str, Any], header: Dict[str, Any], files: Sequence[ExecutionInputFile], *, timeout_s: float,
-    on_output: Optional[OutputSink] = None,
+    on_output: Optional[OutputSink] = None, until: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
     """Resolve the workspace's link and make one exchange; returns (link, answer, outputs).
 
@@ -589,7 +601,7 @@ def _linked_exchange(
     for attempt in (1, 2):
         link = broker.resolve(**resolve)
         try:
-            answer, outputs = _exchange(link, header, files, timeout_s=timeout_s, on_output=on_output)
+            answer, outputs = _exchange(link, header, files, timeout_s=timeout_s, on_output=on_output, until=until)
         except LinkUnreachable as exc:
             broker.forget(link["workspace_key"])
             if attempt == 1:
@@ -611,6 +623,39 @@ def _linked_exchange(
             delivered(link, header, answer)
         return link, answer, outputs
     raise RuntimeError("unreachable")  # the loop always returns or raises
+
+
+# A command's metadata key naming the background call it runs for; the commands it starts carry it on.
+BACKGROUND_CALL_KEY = "workspace_background_call"
+# Kept back from a call's time limit, so the workspace's answer reaches the caller before the caller gives up.
+LIMIT_ANSWER_MARGIN_S = 2.0
+
+
+def request_turn(kind: str) -> Dict[str, Any]:
+    """The header keys that say whose turn a request takes: its lane, and for an ``exec`` what is left of the
+    calling command's time limit.
+
+    Both come from the running command, never from the model. A lane is one
+    agent's own tool calls (its conversation), or one call it runs in the
+    background (``BACKGROUND_CALL_KEY``). A request made outside a tool call
+    (the person's file view, a preview they open, a renewal) names none, so
+    it waits for no other request's lane.
+    """
+    from motet.core.commands.command_data_classes import ToolExecutionData
+    from motet.core.commands.context.core import get_motet_context_optional, remaining_command_timeout_seconds
+
+    motet = get_motet_context_optional()
+    command = getattr(motet, "_command", None)
+    if motet is None or command is None:
+        return {}
+    turn: Dict[str, Any] = {}
+    if isinstance(getattr(command, "data", None), ToolExecutionData) and motet.conversation_id:
+        call = str(motet.metadata.get(BACKGROUND_CALL_KEY) or "")
+        turn[LANE_KEY] = f"{motet.conversation_id}:{call}" if call else str(motet.conversation_id)
+    left = remaining_command_timeout_seconds(command) if kind == "exec" else None
+    if left is not None:
+        turn[LIMIT_KEY] = round(left - min(LIMIT_ANSWER_MARGIN_S, left / 10), 2)
+    return turn
 
 
 # Lines of each stream one command puts in the tenant's seat log.
@@ -667,11 +712,16 @@ class WorkspaceSeat:
         self, header: Dict[str, Any], files: Sequence[ExecutionInputFile], *, timeout_s: float,
         on_output: Optional[OutputSink] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
+        turn = request_turn(str(header.get("type") or ""))
+        limit = turn.pop(LIMIT_KEY, None)  # counted from here, whatever the workspace takes to start
+        until = None if limit is None else time.monotonic() + limit
+        header = {**header, **turn}
         if not self._call_id:
-            return _linked_exchange(self._scope, header, files, timeout_s=timeout_s, on_output=on_output)
+            return _linked_exchange(self._scope, header, files, timeout_s=timeout_s, on_output=on_output, until=until)
         if self.fresh_link is None:
             self.fresh_link = get_workspace_seat_broker().resolve(**self._scope, call_id=self._call_id)
-        answer, outputs = _exchange(self.fresh_link, header, files, timeout_s=timeout_s, on_output=on_output)
+        answer, outputs = _exchange(self.fresh_link, header, files, timeout_s=timeout_s, on_output=on_output,
+                                    until=until)
         return self.fresh_link, answer, outputs
 
 
@@ -779,6 +829,8 @@ def _exec_in_seat(
         timed_out=bool(answer.get("timed_out")), stdout_truncated=bool(answer.get("stdout_truncated")),
         stderr_truncated=bool(answer.get("stderr_truncated")), backend=BACKEND_ID, backend_ref=link["seat_id"],
     )
+    result.stopped_at_call_limit = bool(answer.get("stopped_at_call_limit"))
+    result.waited_s = float(answer.get("waited_s") or 0.0) + float(answer.get("waited_own_s") or 0.0)
     scratch = parse_scratch(answer.get("scratch"))
     if scratch is not None:
         result.scratch = ScratchUsage(**scratch)

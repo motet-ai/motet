@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-26
 
 Description:
     Sub-agents as an ordinary tool: one, or several in parallel.
@@ -160,6 +160,10 @@ TOOL_NAME = "core.spawn_agents"
 #: Tools a sub-agent never has: it starts no sub-agents, so it has none to write to.
 NOT_FOR_SUBAGENTS = (TOOL_NAME, "core.ask_agent", "core.message_agent", "core.start_conversation")
 
+# A shell handed to a sub-agent brings its process tool, as the shell does in the parent's own turn: a command too
+# long for the shell needs it, and other agents' commands wait for a shell command and not for a process.
+SHELL_BRINGS = {"core.code_shell": "core.code_process", "core.skill_shell": "core.skill_process"}
+
 # Width rail. Each task is a worker slot held for the duration of the fan-out,
 # so an unbounded list starves the pool until gather timeout (ADR-0023 Risk 5).
 MAX_FANOUT_WIDTH = 8
@@ -276,7 +280,8 @@ class SpawnTask(BaseModel):
             "unless discover is true. Leave empty only if the work needs no "
             "tools: a sub-agent that has to go find its own tools usually "
             "spends its whole budget doing so and returns nothing. Names you "
-            "cannot use yourself are ignored."
+            "cannot use yourself are ignored. core.code_shell brings "
+            "core.code_process with it, for a command too long for the shell."
         ),
     )
     discover: bool = Field(
@@ -898,9 +903,12 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     child_ids = [spawn_child_id(parent_agent_id, before + index) for index in range(len(tasks))]
+    # Others work beside a sub-agent when it has siblings or its parent goes on working. The same on every re-entry.
+    with_company = len(tasks) > 1 or in_background
     calls = []
     for index, task in enumerate(tasks):
         child = children_by_index[index]
+        note = company_note(allowed_by_task[index]) if with_company else ""
         calls.append(child_call(
             motet,
             metadata=parent_metadata,
@@ -908,7 +916,7 @@ def run_spawn_agents(params: Dict[str, Any]) -> Dict[str, Any]:
             child_id=child_ids[index],
             child_cid=child_cids[index],
             lineage=(child.parent_conversation_id, child.root_conversation_id) if child is not None else None,
-            instruction=task.instruction,
+            instruction=f"{task.instruction}\n\n{note}" if note else task.instruction,
             discover=wants_discovery[index],
             tool_filter_metadata=child_filters[index],
             tool_schemas=schemas_by_task[index],
@@ -933,6 +941,35 @@ class ChildCatalog(NamedTuple):
     filter_metadata: Dict[str, Any]
 
 
+def with_process_tools(declared: Sequence[str]) -> List[str]:
+    """The declared names, each shell followed by its process tool (``SHELL_BRINGS``)."""
+    names: List[str] = []
+    for name in declared:
+        names.append(name)
+        if name in SHELL_BRINGS:
+            names.append(SHELL_BRINGS[name])
+    return list(dict.fromkeys(names))
+
+
+def company_note(allowed: Sequence[str]) -> str:
+    """What a sub-agent given the shell and its process tool is told when other agents work in its workspace
+    while it does.
+
+    Added to its task, not to its system prompt, which is one string for
+    every sub-agent. A sub-agent its parent waits for alone is told nothing:
+    its commands hold nobody up, so they belong in the shell.
+    """
+    if "core.code_shell" not in allowed or "core.code_process" not in allowed:
+        return ""
+    from motet.core.tools.name_hints import model_tool_name
+
+    shell, process = model_tool_name("core.code_shell"), model_tool_name("core.code_process")
+    return (f"Other agents are working in this workspace while you do. Start any command that may take over 30 "
+            f"seconds with {process}, not {shell}: the shell runs one command at a time for all of you, so a long "
+            "one there makes the others wait, and a process does not. The one exception is a timing run, which "
+            f"stays in {shell}: beside other commands its numbers are off.")
+
+
 def child_catalog(
     motet: Any, parent_filter_metadata: Dict[str, Any], declared: Sequence[str], *, discover: bool,
 ) -> ChildCatalog:
@@ -941,6 +978,7 @@ def child_catalog(
     ``discover``, or no name the parent may hand on, keeps the required_tools pin and stays on
     the discovery path.
     """
+    declared = with_process_tools(declared)
     allowed = _allowed_declared_tools(parent_filter_metadata, declared)
     discover = bool(discover) or not allowed
     schemas = None if discover else resolve_child_tool_schemas(motet, allowed)

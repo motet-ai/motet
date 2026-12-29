@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-10-28
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Unit tests for Manage's navigation: who enters, which entries and
@@ -63,7 +63,7 @@ test("an organization's admin sees the eleven entries, each with its tabs, and n
   assert.deepEqual(tabs(admin, "oversight"),
     ["/oversight/approvals", "/oversight/tool-policy", "/oversight/checks", "/oversight/action-record"]);
   assert.deepEqual(tabs(admin, "cost"), ["/cost", "/cost/compute", "/cost/calls", "/cost/budgets"]);
-  assert.deepEqual(tabs(admin, "organization"), ["/organization", "/organization/people", "/organization/settings"]);
+  assert.deepEqual(tabs(admin, "organization"), ["/organization", "/organization/people", "/organization/app-sign-ins", "/organization/settings"]);
   assert.equal(visibleEntry(admin, "infrastructure"), undefined);
 });
 

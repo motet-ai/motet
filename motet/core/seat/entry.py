@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-16
+Last Modified: 2026-12-26
 
 Description:
     Guest entry for hibernated Firecracker worker seats. The golden image
@@ -93,6 +93,11 @@ Notes:
       context, the discovery store and the commands all call the wake's
       address. The artifact store is rebuilt from env after each quiesce,
       so its endpoint needs only the env the wake sets.
+    - A seat with a volume (``SeatRole.has_volume``) syncs its disks as
+      soon as it sees ``hibernate.json``, before its quiesce begins. Once
+      quiesced it answers each newer request (``_await_wake``): a hibernate
+      whose memory file could not be written leaves the guest running and
+      quiesced, and the host's next stop waits for its marker again.
     - ``hibernate.json`` ends listen so a claimed guest can be
       snapshotted without live Redis or MCP pubsub
     - Blank-pool env is applied here so the guest is never routable
@@ -155,7 +160,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from motet.core.distributed.snapshot_state import register_snapshot_unsafe
 from motet.core.seat import console as seat_console
 from motet.core.utils.env import env_flag, env_float
@@ -1312,15 +1317,24 @@ def _drop_memory_vector_store() -> bool:
 register_snapshot_unsafe("memory_vector_store", _drop_memory_vector_store)
 
 
-def _arm_hibernate(shutdown_event: Any, loop: Any) -> None:
-    """End Taskiq listen when the host serves hibernate.json."""
+def _arm_hibernate(shutdown_event: Any, loop: Any, *, sync_first: bool = False) -> Dict[str, Any]:
+    """End Taskiq listen when the host serves hibernate.json; returns the request, filled in when it is seen.
+
+    ``sync_first`` (a seat with a volume): write the guest's disks as soon
+    as the request is seen, from this thread. The host ends the VM of a seat
+    whose quiesce does not finish in time, and what was written before the
+    request is on the volume whatever held the quiesce up.
+    """
+    request: Dict[str, Any] = {}
 
     def _run() -> None:
         while True:
             try:
                 with urllib.request.urlopen(HIBERNATE_URL, timeout=0.2) as resp:
-                    json.loads(resp.read().decode())
+                    request.update(json.loads(resp.read().decode()))
                 _log("HIBERNATE_SEEN source=http")
+                if sync_first:
+                    os.sync()
                 loop.call_soon_threadsafe(shutdown_event.set)
                 return
             except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
@@ -1329,6 +1343,44 @@ def _arm_hibernate(shutdown_event: Any, loop: Any) -> None:
     threading.Thread(
         target=_run, daemon=True, name="fc-hibernate-watch"
     ).start()
+    return request
+
+
+def _await_wake(label: str, *, answered: Dict[str, Any], quiesce_again: Optional[Callable[[], None]] = None) -> dict:
+    """The next wake payload; until it comes, ``quiesce_again`` answers every hibernate request after ``answered``.
+
+    A hibernate that fails once the guest has quiesced (the host could not
+    write its memory file) leaves this guest running and quiesced, and a
+    tenant Valkey in it still takes writes. The host's next stop or
+    hibernate of the seat serves a new ``hibernate.json`` (another
+    ``unix_time``) and waits for the marker again: ``quiesce_again`` writes
+    the guest's disks and posts it. It runs on a thread, so the wake poll
+    stays as fast as it is alone. A restored guest finds no request: the
+    host clears it before a start.
+    """
+    if quiesce_again is None:
+        return _poll_json(RESUME_URL, label=label)
+    done = threading.Event()
+
+    def _run() -> None:
+        last = answered.get("unix_time")
+        while not done.wait(HIBERNATE_POLL_S):
+            try:
+                with urllib.request.urlopen(HIBERNATE_URL, timeout=0.2) as resp:
+                    asked = json.loads(resp.read().decode()).get("unix_time")
+            except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+                continue  # nothing served, or no answer: look again
+            if asked == last or done.is_set():
+                continue
+            last = asked
+            _log("HIBERNATE_SEEN source=http again=yes")
+            quiesce_again()
+
+    threading.Thread(target=_run, daemon=True, name="fc-hibernate-again").start()
+    try:
+        return _poll_json(RESUME_URL, label=label)
+    finally:
+        done.set()
 
 
 # The guest's side of the host link; sockets to it are the seat's own.
@@ -1421,7 +1473,8 @@ def run_golden_cycle(server: Any, role: Any, ident: dict, *, on_wake: Optional[A
     link secret, run ``on_wake(resume)`` (which returns extra ``SEAT_SET``
     fields), listen, wait for hibernate, quiesce the server, flush the
     guest's outbound TCP, print the quiesce marker with the server's
-    suffix, wait for the next resume, and flush the outbound TCP again
+    suffix, wait for the next resume (a volume role answers a newer
+    hibernate request meanwhile, ``_await_wake``), and flush the outbound TCP again
     (a child's connections from before the snapshot have no NAT state). The markers are the role's
     (``motet.core.seat.roles``), the contract with the host.
     """
@@ -1456,13 +1509,22 @@ def run_golden_cycle(server: Any, role: Any, ident: dict, *, on_wake: Optional[A
             loop.run_forever()
             return 0
         hibernate = asyncio.Event()
-        _arm_hibernate(hibernate, loop)
+        request = _arm_hibernate(hibernate, loop, sync_first=role.has_volume)
         loop.run_until_complete(hibernate.wait())
         suffix = loop.run_until_complete(server.quiesce())
         flush_guest_tcp()
         drop_page_cache_for_snapshot()
-        _mark(" ".join(part for part in (role.quiesce_marker, suffix, _quiesce_summary()) if part), snapshot=True)
-        resume = _poll_json(RESUME_URL, label=waiting)
+
+        def _mark_quiesced(suffix: str = suffix) -> None:
+            _mark(" ".join(part for part in (role.quiesce_marker, suffix, _quiesce_summary()) if part), snapshot=True)
+
+        def _quiesce_again() -> None:
+            # The server admits nothing and its processes are frozen since the quiesce: the disks are all there is.
+            os.sync()
+            _mark_quiesced()
+
+        _mark_quiesced()
+        resume = _await_wake(waiting, answered=request, quiesce_again=_quiesce_again if role.has_volume else None)
         _log(f"RESUME_SEEN source=http role={role.name}")
         # A child may have reconnected between the flush and the snapshot;
         # whatever it holds now has no NAT state behind it. Reset it before

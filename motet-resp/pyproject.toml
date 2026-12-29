@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "motet-resp"
-version = "0.6.0"
+version = "0.7.0"
 description = "Motet Valkey gateway: the RESP framers it runs on every byte it carries, compiled"
 readme = "README.md"
 license = "FSL-1.1-ALv2"

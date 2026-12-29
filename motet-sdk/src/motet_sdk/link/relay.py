@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     The platform's device relay is the public door. Devices and their
@@ -254,10 +254,12 @@ class RelayDeviceClient:
     """A device's connection to the relay: one TCP/TLS connection, an attachment each time its broker is there."""
 
     def __init__(self, open_connection: OpenConnection, *, token: str, device_id: str,
-                 on_token: Optional[Callable[[str], None]] = None) -> None:
+                 on_token: Optional[Callable[[str], None]] = None,
+                 on_connected: Optional[Callable[[], None]] = None) -> None:
         self._open = open_connection
         self._token = token
         self._on_token = on_token
+        self._on_connected = on_connected
         self.device_id = device_id
         self._reader: Optional[asyncio.StreamReader] = None
         self._frames: Optional[FrameWriter] = None
@@ -289,6 +291,13 @@ class RelayDeviceClient:
             self._on_token(next_token)  # kept before the link is used: the next connect needs it
         self._token = next_token
         self._reader, self._frames = reader, frames
+        if self._on_connected is not None:
+            self._on_connected()  # the relay holds this device: its person's agents reach it
+
+    @property
+    def connected(self) -> bool:
+        """The relay holds this device's connection now."""
+        return self._reader is not None
 
     async def _send(self, kind: int, channel: int = 0, payload: bytes = b"") -> None:
         if self._frames is None:

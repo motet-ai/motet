@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-24
 
 Description:
     One in-process ReAct iteration (model → tools → observation). Not a queued worker
@@ -72,6 +72,7 @@ from .loop_discovery import (
     build_context_query,
     ensure_tool_filter_required_tools,
     merge_sticky_tool_schemas,
+    offer_saved_result_reader,
     with_ask_tool,
 )
 from .loop_execution import (
@@ -1090,6 +1091,8 @@ def agentic_loop(data: AgenticLoopData) -> Dict[str, Any]:
             data.tool_filter_metadata,
             list(ATTACHMENT_TOOL_NAMES),
         )
+    if is_first_model_call and _is_motet_owned_turn(data):
+        offer_saved_result_reader(data, motet)
 
     # Stream agentic loop start event
     motet.stream_event(

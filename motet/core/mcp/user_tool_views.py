@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-28
 
 Description:
     Which of a service's tools this user's own server offers. A per-user MCP
@@ -246,13 +246,21 @@ def tool_offered_to_user(tool_name: str, motet: Any) -> bool:
     return user_tool_filter_from_context(motet).permits(tool_name)
 
 
-def drop_tools_not_offered_to_user(items: List[Dict[str, Any]], motet: Any) -> List[Dict[str, Any]]:
-    """``items`` (dicts with a ``name``) without the MCP and device tools the context's user is not offered."""
-    from motet.core.devices.presence import drop_unoffered_for
+def drop_tools_not_offered_to_user(items: List[Dict[str, Any]], motet: Any, *,
+                                   note_device: bool = False) -> List[Dict[str, Any]]:
+    """``items`` (dicts with a ``name``) without the MCP and device tools the context's user is not offered.
+
+    With ``note_device`` (search results) the first device tool taken out stays as its name and a
+    note that says why it cannot run and how the person connects a device.
+    """
+    from motet.core.devices.presence import drop_unoffered_for, note_unoffered
 
     flt = user_tool_filter_from_context(motet)
     if flt.filters:
         items = [item for item in items if not isinstance(item, dict) or flt.permits(str(item.get("name") or ""))]
+    if note_device:
+        return note_unoffered(items, tenant_id=getattr(motet, "tenant_id", None),
+                              principal_id=getattr(motet, "principal_id", None))
     return drop_unoffered_for(motet, items,
                               name_of=lambda item: str(item.get("name") or "") if isinstance(item, dict) else "")
 

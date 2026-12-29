@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-17
+Last Modified: 2026-12-24
 
 Description:
     Every platform member serves at once, on one shared clock: each holds
@@ -18,7 +18,9 @@ Description:
     while its role entries are left to the reclaim and a live member is never
     touched. The status line says ok, stale, down or degraded (a live member
     reports platform commands missing) and counts live members; the status
-    row carries the member's platform command check.
+    row carries the member's platform command check. The readiness check a
+    restart waits on passes only for this container's own member, fresh and
+    with every platform command.
 
 Dependencies:
     - motet.core.workers.platform_member
@@ -257,3 +259,32 @@ def test_the_status_row_carries_the_platform_command_check(world, monkeypatch) -
     row = json.loads(world.redis.hgetall(pm.MEMBERS_KEY)["a"])
     assert row["commands_ok"] is False and row["missing_commands"] == ["core.ensure_tenant_seat"]
     assert row["boot_id"] == "b00t" and row["registry_size"] == 16
+
+
+def test_a_container_is_ready_only_for_its_own_fresh_member_with_every_command(world, monkeypatch, capsys) -> None:
+    """A restart waits on this before it replaces the next member: another container's row never counts."""
+    monkeypatch.setattr(pm.time, "time", world.clock)
+    monkeypatch.setattr(pm, "_sync_client", lambda: world.redis)
+    monkeypatch.setattr(pm.socket, "gethostname", lambda: "new1")
+
+    def row(member: str, **fields) -> None:
+        world.redis.hset(pm.MEMBERS_KEY, member, json.dumps({"updated_at": world.clock.now, **fields}))
+
+    def check() -> tuple:
+        return pm.main(), capsys.readouterr().out.strip()
+
+    row("old1-9-aaaaaa", commands_ok=True)  # the other member, serving
+    assert check() == (1, "platform member of new1 is not ready: no status row of this container yet")
+
+    row("new1-9-bbbbbb")  # joined, no command check yet
+    assert check()[0] == 1
+
+    row("new1-9-bbbbbb", commands_ok=False, missing_commands=["core.ensure_tenant_seat"])
+    assert check() == (1, "platform member of new1 is not ready: platform commands missing: core.ensure_tenant_seat")
+
+    row("new1-9-bbbbbb", commands_ok=True)
+    assert check() == (0, f"{pm.READY_MARKER} new1-9-bbbbbb")
+
+    world.clock.now += pm.STALE_HEARTBEAT_S + 1  # it stopped writing
+    assert check()[0] == 1
+

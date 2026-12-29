@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-23
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Top-level React application for the Chat Explorer UI. This file is the main
@@ -187,6 +187,7 @@ import {
   type ReasoningEffort, type DeleteConversationOptions, listAgents, type AgentListing, setConversationExtraction,
 } from "@motet/client";
 import { ChatHeader } from "./components/ChatHeader";
+import { DeviceStatus } from "./components/DeviceStatus";
 import { LeftSidebar } from "./components/LeftSidebar";
 import { RightSidebar, type RailExtraView, type RailViewKey } from "./components/RightSidebar";
 import { BulbOffOutlined } from "./components/icons";
@@ -1204,6 +1205,7 @@ function AppContent({ darkMode, setDarkMode }: { darkMode: boolean; setDarkMode:
           onOpenLockbox={() => openRailView("lockbox")}
           manageHref={userIsAdmin ? organizationBasePath("/manage", userTenantId || "") : null}
           onOpenSupport={auth.jwt && auth.jwt.trim().length > 20 && conversationId ? () => setSupportOpen(true) : undefined}
+          devices={auth.jwt && auth.jwt.trim().length > 20 ? <DeviceStatus headers={memoryHeaders} /> : undefined}
           narrow={narrow}
         />
 

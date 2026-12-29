@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-16
+Last Modified: 2026-12-28
 
 Description:
     Preflight and environment setup so lima / Firecracker local mode
@@ -76,6 +76,7 @@ DEFAULT_LIMA_MOTET_ROOT = "/motet"
 # Firecracker guests reach published Compose ports via this host IP.
 DEFAULT_LIMA_COMPOSE_HOST = "172.28.0.1"
 _LIMA_COMPOSE_ENV = (
+    "MOTET_BIND_ADDRESS",
     "MOTET_IMAGE_REGISTRY",
     "MOTET_IMAGE_TAG",
     "MOTET_LIFECYCLE_BACKEND",

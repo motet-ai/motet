@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-25
 
 Description:
     Unit tests for agent bare-alias opt-in behavior (issue #186). Bare agent_id is
@@ -27,6 +27,7 @@ import pytest
 from motet.core.agents.registry import (
     AgentConfig,
     AgentConfigRegistry,
+    SUBAGENT_EARLIER_RESULTS_NOTE,
     get_agent_registry,
 )
 
@@ -163,3 +164,15 @@ class TestBuiltinShortNames:
             f"{sub.max_iterations} tool rounds"
             in sub.metadata["discovery_system_prompt"]
         )
+
+    def test_a_sub_agent_is_told_that_earlier_results_are_not_refreshed(self) -> None:
+        """In both briefs, once, and in the first run's as in a follow-up's, so the prompt's start never changes."""
+        from motet.core.tools.builtin.spawn_agents import _child_conversation_history
+
+        sub = get_agent_registry().get("core.subagent")
+        assert "not refreshed" in SUBAGENT_EARLIER_RESULTS_NOTE
+        for discover, stored in ((False, sub.system_prompt), (True, sub.metadata["discovery_system_prompt"])):
+            (brief,) = _child_conversation_history(discover=discover)
+            assert brief.content == stored
+            assert stored.count(SUBAGENT_EARLIER_RESULTS_NOTE) == 1
+        assert SUBAGENT_EARLIER_RESULTS_NOTE not in get_agent_registry().get("core.default").system_prompt

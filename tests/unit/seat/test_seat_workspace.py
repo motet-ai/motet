@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-26
 
 Description:
     The guest half of a workspace seat: the link server's exec mode, the framed
@@ -345,7 +345,8 @@ def test_the_launcher_binds_scratch_and_enters_a_skills_network_namespace_on_req
     # files a request binds under /run; nothing else from the guest's root.
     sandbox = argv[argv.index("/usr/bin/bwrap"):argv.index("--chdir")]
     sources = [sandbox[i + 1] for i, a in enumerate(sandbox) if a in ("--bind", "--ro-bind", "--dev-bind")]
-    assert sources == ["/opt/motet/bundle/rootfs", "/scratch"]
+    assert sources == ["/opt/motet/bundle/rootfs", "/scratch", "/scratch/.motet", "/scratch/.motet/processes"]
+    assert sandbox[sandbox.index("/scratch/.motet/processes") - 1] == "--ro-bind"
     plain = ws.bwrap_argv(["true"], cwd="/scratch")
     assert plain[0] == "/bin/sh" and "--unshare-net" not in plain
     # A guest arch the filter is not built for runs no call at all, never one without it.
@@ -530,6 +531,11 @@ def test_a_quiesce_freezes_the_workspaces_processes_until_the_next_lifes_first_p
     assert frozen == [41, 42]
     assert before == [("freeze", os.getpid()), ("sync",)]  # frozen, then the volume synced; nothing thawed yet
     assert events[2:] == [("thaw", [41, 42])]  # once, at the first proven request
+
+
+def test_the_freeze_tells_the_quiesce_what_it_had_to_kill(scratch: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ws._server, "freeze_below", lambda root, **_: ([41], [42]))
+    assert asyncio.run(ws._WorkspaceSeat().before_snapshot()) == [42]
 
 
 def test_frozen_processes_no_request_thawed_stay_on_the_list_and_the_cleared_wake_payload_thaws_them(

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     The lifecycle for a child conversation created by a fan-out: mint an
@@ -90,7 +90,7 @@ from __future__ import annotations
 from motet.core.conversations.lineage import SPAWN_CHILD_KIND
 from motet.core.distributed.tenant_keys import normalize_tenant_id
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 import structlog
 
@@ -595,10 +595,13 @@ def create_child_conversation(
     return child
 
 
-def store_child_reply(motet: Any, *, child_cid: str, answer: Dict[str, Any], joined: List[Any]) -> bool:
+def store_child_reply(motet: Any, *, child_cid: str, answer: Dict[str, Any], joined: List[Any],
+                      ran: Optional[Sequence[Any]] = None) -> bool:
     """Write what a sub-agent came to as a row of its conversation, after its brief; False when it could not be.
 
-    ``answer`` is the fan-in's row for it (empty when it gave none), ``joined`` the person's messages it read.
+    ``answer`` is the fan-in's row for it (empty when it gave none), ``joined`` the person's messages it read,
+    and ``ran`` the run's replies that called tools and their results, stored as they are for its later turns
+    (None when it called none, empty when an earlier row holds them all).
     """
     from motet.core.agents import CORE_SUBAGENT_ID
     from motet.core.conversations.transcript_replay import text_before_tools_metadata
@@ -612,8 +615,9 @@ def store_child_reply(motet: Any, *, child_cid: str, answer: Dict[str, Any], joi
             agent_id=CORE_SUBAGENT_ID, root_turn=False, joined=joined,
             # This command ran the sub-agent's loop, so its stamp is the sub-agent's own.
             assistant_metadata=text_before_tools_metadata(getattr(motet, "metadata", None)) if answer else None,
-            # A row with no answer yet (a request, or a wait for an approval) leaves the calls to the reply's row.
-            include_tool_invocations=bool(answer),
+            # The run's own messages hold its calls; the tool records serve an answer whose run left none. A row
+            # with neither (a request, or a wait for an approval) leaves the calls to the run's own row.
+            ran=list(ran or ()), include_tool_invocations=bool(answer) and ran is None,
             thinking_text=str(answer.get("thinking_text") or "").strip() or None,
             thinking_ms=answer.get("thinking_ms"), model_calls=answer.get("model_calls"),
             tool_summaries=answer.get("tool_summaries") or None, cost_usd=answer.get("cost_usd"),

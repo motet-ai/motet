@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-04
+Last Modified: 2026-12-28
 
 Description:
     Prompt-assembly policies for ``core.agent_turn``, selected from
@@ -40,7 +40,8 @@ Notes:
       ``motet_system_primary``, ``agent_system_appendix`` under
       ``client_system_primary``), the client's system messages under
       ``client_system_primary``, and the turn's memory facts block
-      (``memory_recall``) and files list (``files``). Protected messages carry
+      (``memory_recall``), files list (``files``) and connected-device line
+      (``device``). Protected messages carry
       metadata so TokenBudgetProvider and the post-prepare_context re-merge
       keep them.
     - The agent's own prompt carries ``AUTHORED_PROMPT_KEY``: it names tools
@@ -63,9 +64,9 @@ PROMPT_POLICY_DEFAULT = PROMPT_POLICY_MOTET_SYSTEM_PRIMARY
 _CLIENT_SYSTEM_SOURCE = "client_system"
 _AGENT_APPENDIX_SOURCE = "agent_system_appendix"
 _AGENT_PROMPT_SOURCE = "agent_system_prompt"
-# System messages Motet adds to every turn's context: the memory facts block
-# and the person's files list. The budget keeps them like the agent's prompt.
-_MOTET_CONTEXT_SOURCES = frozenset({"memory_recall", "files"})
+# System messages Motet adds to a turn's context: the memory facts block,
+# the person's files list and the line that says their device is connected. The budget keeps them like the agent's prompt.
+_MOTET_CONTEXT_SOURCES = frozenset({"memory_recall", "files", "device"})
 _PROTECTED_SOURCES = frozenset({_CLIENT_SYSTEM_SOURCE, _AGENT_APPENDIX_SOURCE, _AGENT_PROMPT_SOURCE}) | _MOTET_CONTEXT_SOURCES
 
 

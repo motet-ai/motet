@@ -20,7 +20,7 @@ Manage is the admin console. It is at `/manage/` on your Motet address, and you 
 | **Data** | Memory, Files, Conversations | See what is stored, by its metadata |
 | **Credentials** | Credentials, Services, Model keys | Hold your organization's keys and see what people have connected |
 | **Cost** | Spend, Compute time, Model calls, Budgets | See what was spent and by whom, and set limits |
-| **Organization** | Projects, People, Settings | Add projects and people, and give roles |
+| **Organization** | Projects, People, App sign-ins, Settings | Add projects and people, give roles, and connect the sign-in of an application you build |
 
 An entry's pages are tabs across the top. **Help**, in the header, holds this documentation and the API reference.
 

@@ -80,7 +80,9 @@ A workspace's wake payload also carries a marker key of its life's own (`marker_
 seat's record, never on `/shelf`): its markers count only signed under it (`_marker_verified`), the proof is read
 only from a signed serving marker, and a quiesce marker counts only when written after the host asked for the
 hibernate (`_log_offsets`). Only a signed serving marker ends the start's wait, and a seat that signs none fails
-its start; an MCP server seat's is `{secret}` alone, since it serves its link
+its start. Any process in a guest can post a marker, so the slot's marker file is capped: past 256 KiB its server
+takes only a marker signed under the life's key, up to 512 KiB, answers 429 for the rest, and the agent logs `seat
+marker file full` once. A flooded seat with no marker key has only its console left to say it has quiesced; an MCP server seat's `link` is `{secret}` alone, since it serves its link
 from Valkey streams and the host exposes no port for it. With `MOTET_FC_HOST_LINK_PORT_BASE` set a workspace
 seat's `link` also carries `routable` (`host`, `port` on the
 host's link address, a fixed port per slot of the two the slot holds, DNATed to the slot) and
@@ -105,6 +107,35 @@ a `stop` with `hibernate: true`, and every other stop a `stop` (with
 same routes and answers, reports its own `substrate` and `offers` on
 `/shelf`, and is a host row naming that substrate; the platform's side of
 it is one entry in `HOST_BACKENDS` ([seat-registry.md](./seat-registry.md)).
+
+**A stop that keeps a volume asks the guest first.** For a `stop` with
+`keep_volume` of a running seat with a volume, the agent clears the wake
+payload, serves `hibernate.json` and waits for the role's quiesce marker
+(signed, for a seat with a marker key) before it ends the VM, so what the
+guest accepted is on the volume. It waits at most the request's
+`timeout_seconds` (30 by default; the platform sends 30): a guest that does
+not answer is logged (`seat stopped without its guest's quiesce`, and a
+`stop_unsynced` line on the seat's log) and stopped all the same. A seat
+still starting, or whose VMM has exited, is not asked, and neither is a seat
+whose volume is being discarded. For a tenant Valkey the agent first has its
+gateway quiesce the tenant, closing the connections still in use, so no write
+is taken after the guest's sync; a gateway that answers no does not hold the
+stop. A hibernate whose memory file cannot be written resumes its VM with the
+guest quiesced, and a tenant Valkey there takes writes again. Such a guest
+answers each newer `hibernate.json` (`entry._await_wake`): it writes its disks
+and posts its marker again, so the next stop is as quick and keeps as much as
+the first would have.
+
+**What a host's own failure keeps.** Only a stop or a hibernate asks a guest.
+A host that shuts down or reboots kills its VMs, and what a guest had not
+written to its volume is lost: by Linux's writeback defaults about a
+workspace's last half minute, and about a tenant Valkey's last second
+(`appendfsync everysec`). Volume drives use Firecracker's default cache type,
+`Unsafe`, which offers the guest no flush: a guest's `sync` or `fsync` reaches
+the host's memory and not its disk, so a host that loses power or crashes can
+lose about the last half minute even of synced writes. A volume's copy in the
+bucket is made when its seat stops or hibernates, not while it runs: a lost
+host takes what was written since.
 
 **Connections.** The agent keeps an idle client connection open 5 s
 (`KEEP_ALIVE_SECONDS`, uvicorn's `timeout_keep_alive`). The platform's
@@ -321,7 +352,13 @@ from the host's current one (`inventory.bake_is_stale` against
 `current_bake()`): the `rootfs` stamp of its role's disk, or the
 overlay stamp (Motet's code and the seat package) when the host has one;
 a tenant Valkey follows its image pin instead of either. It is the test `/shelf` reports as
-`bake_stale` and the one a start applies. A start never restores a
+`bake_stale` and the one a start applies. `/shelf` also reports stale a
+version whose recorded disk image is not on the host when the role's base
+disk cannot stand in for it (a seat that ran past the cleanup of its image
+and hibernated after): a start passes over it the same way and takes the
+golden with the seat's volume. `motet-firecracker gc` with no agent listening
+(its timer fires while the agent restarts) keeps what every seat recorded on
+the host was restored from, and sweeps nothing when a record cannot be read. A start never restores a
 stale version: it takes the role's golden. The host keeps no stale
 version it can drop:
 
@@ -684,8 +721,12 @@ upstreams; Several processes). The open-file limit applies to each
 gateway process.
 
 Each seat gets a network namespace `motet-fc-{slot}` reproducing the
-snapshotted guest address, a veth uplink `10.{octet}.{slot}.0/24` with
-NAT, a private mount namespace, and a reflink copy of its role's disk
+snapshotted guest address, a veth uplink with NAT (slot `n` holds the /30
+at offset `4n` of `10.{octet}.0.0/16`: the host end, then the namespace
+end; a host runs seats in slots 1 to `MOTET_FC_HOST_MAX_SLOT`, 1023 by
+default and at most 16383, less the golden slots, and refuses a start
+with none free as `no_capacity`; an agent that starts ends a running seat
+whose namespace does not hold its slot's address), a private mount namespace, and a reflink copy of its role's disk
 bound over the baked path. Concurrent hibernates pass a gate
 (`MOTET_FC_HOST_HIBERNATE_CONCURRENCY`, default 2; a role a caller may
 wait on, such as a worker, ahead of the linked roles, MCP server and
@@ -731,7 +772,11 @@ under the restored guest would leave its cached inodes on freed blocks (a module
 NUL bytes on dev, 2026-10-03). A seat whose VMM exits on its own after its start answered is retired by
 the agent within `MOTET_FC_HOST_REAP_S` (2 s; console `seat VMM exited; seat
 retired` with the VMM's last words), so it gives back its slot and its class
-memory; a seat starting or stopping is left to that call. When the exited seat's state is a volume (a workspace, a tenant Valkey), the agent holds the volume, deletes the seat's warm versions and queues the volume's push: a memory file from before the volume's last writes is never resumed on it, and the next start is the golden with the volume. A guest whose seat process ends, however it ends (an error that leaves the listen, a kill for memory), restarts itself (`FailureAction` and `SuccessAction` `reboot-force` on its unit, `bake/driver.py`), which ends its VMM, so a seat with nothing serving in it is retired the same way and the platform starts another when work asks for one. A start or
+memory; a seat starting or stopping is left to that call. The same pass bounds each VM's console file (`console_file.py`): one that holds
+over 16 MiB has all but its newest 8 MiB freed in place, its length and every reader's offset unchanged (on XFS a file still
+being written takes up to about twice what it holds, in space set aside past its end). The
+limit is checked once a pass, and not while no agent runs. The agent reads at most the last 1 MiB of a console for a marker or an
+exit, and the seat log collector at most its newest 8 MiB a read. When the exited seat's state is a volume (a workspace, a tenant Valkey), the agent holds the volume, deletes the seat's warm versions and queues the volume's push: a memory file from before the volume's last writes is never resumed on it, and the next start is the golden with the volume. A guest whose seat process ends, however it ends (an error that leaves the listen, a kill for memory), restarts itself (`FailureAction` and `SuccessAction` `reboot-force` on its unit, `bake/driver.py`), which ends its VMM, so a seat with nothing serving in it is retired the same way and the platform starts another when work asks for one. A start or
 hibernate that waits for its guest's marker ends at once when the seat's
 VMM exits (a KVM entry failure after a restore), naming its last console
 lines, instead of waiting out the timeout. The snapshots live on the

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-24
 
 
 Description:
@@ -61,6 +61,9 @@ Notes:
       each wake names its tenant and relays (``motet.core.seat.device_broker``)
       and it serves only ``core.device``. Media and device broker share one
       run function (``_side_seat_run``).
+    - ``has_volume`` marks the roles whose state is a volume (``workspace``
+      and ``valkey``, the host's ``RoleProfile.volume``): such a guest writes
+      its disks as soon as the host asks it to quiesce.
     - ``vault_access`` (``tenant`` or ``none``) is what the seat registry
       issues leases by, never the role name.
     - ``role_for_identity`` raises ``ValueError`` for an unknown role.
@@ -95,6 +98,9 @@ class SeatRole:
     # (``motet.core.mcp.stream_link``). Such a seat gets a lease the Valkey
     # gateway alone accepts, for its own link's streams; the API refuses it.
     stream_link: bool = False
+    # Whether a seat of this role keeps its state on a volume of its own. The host may end such a seat's VM as soon
+    # as it has quiesced, or after it gave up waiting for that, so the guest syncs when the request arrives.
+    has_volume: bool = False
 
 
 def _worker_preload() -> None:
@@ -165,6 +171,7 @@ WORKSPACE = SeatRole(
     preload=_workspace_preload,
     run=_workspace_run,
     vault_access="none",
+    has_volume=True,
 )
 
 def _bundle_run(ident: dict) -> int:
@@ -243,6 +250,7 @@ VALKEY = SeatRole(
     preload=_valkey_preload,
     run=_valkey_run,
     vault_access="none",
+    has_volume=True,
 )
 
 ROLES: Dict[str, SeatRole] = {

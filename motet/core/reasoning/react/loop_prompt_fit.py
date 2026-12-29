@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-24
 
 Description:
     The agentic loop's side of ``motet.core.orchestration.context.prompt_fit``:
@@ -16,6 +16,8 @@ Description:
     lets the loop send the call once more. The turn's calibration record
     lives in ``motet.metadata["token_calibration"]``, which ``agent_turn``
     seeds from the previous turn on the same model and finalize stores.
+    ``output_saver`` saves tool outputs to the artifact store, for a fit that
+    clears them and for a sub-agent's turn that stores them.
 
 Dependencies:
     - motet.core.orchestration.context.prompt_fit: estimates, limits, fitting and the calibration record
@@ -97,8 +99,9 @@ def _calibration(motet: Any) -> MutableMapping[str, Any]:
     return record
 
 
-def _saver(motet: Any) -> Callable[[List[Any]], List[Optional[str]]]:
-    """Save outputs about to be cleared to the artifact store, in one parallel wait.
+def output_saver(motet: Any, *, saved_when: str = "cleared") -> Callable[[List[Any]], List[Optional[str]]]:
+    """Save tool outputs to the artifact store, in one parallel wait: those about to be cleared, or (``saved_when``
+    "turn_end") those a sub-agent's turn stores.
 
     Each is stored as text (``kind`` ``tool_artifact``, deleted with its
     conversation) so its stub can name it for ``core.artifact_read``. A
@@ -116,7 +119,7 @@ def _saver(motet: Any) -> Callable[[List[Any]], List[Optional[str]]]:
             filename=f"{str(getattr(m, 'name', None) or 'tool').replace('.', '_')}.txt",
             conversation_id=conversation_id,
             metadata={"tool_name": getattr(m, "name", None), "tool_call_id": getattr(m, "tool_call_id", None),
-                      "conversation_id": conversation_id, "saved_when": "cleared"},
+                      "conversation_id": conversation_id, "saved_when": saved_when},
             trigger_derivations=False,
             include_text_derivation_for_json=False,
         )) for m in messages]
@@ -161,7 +164,7 @@ def fit_before_call(motet: Any, data: Any, tools: Optional[List[Any]]) -> int:
     calibration = _calibration(motet)
     limit = prompt_limit(provider, model, calibration_window(calibration))
     result = fit_prompt(data.conversation_history, tool_tokens=tools_tokens(tools),
-                        ratio=calibration_ratio(calibration, live=True), limit=limit, save=_saver(motet))
+                        ratio=calibration_ratio(calibration, live=True), limit=limit, save=output_saver(motet))
     if result.changed:
         logger.info("agentic_loop_prompt_fitted", model_provider=provider, model_name=model, limit=limit,
                     outputs_cleared=result.cleared, turns_cut=result.turns_cut, tokens=result.tokens,
@@ -201,7 +204,7 @@ def refit_after_refusal(motet: Any, data: Any, tools: Optional[List[Any]], refus
     limit = int((window or 2 * UNKNOWN_WINDOW_HISTORY_TOKENS) * RETRY_WINDOW_SHARE)
     result = fit_prompt(data.conversation_history, tool_tokens=tools_tokens(tools),
                         ratio=calibration_ratio(calibration, live=True), limit=limit, retry=True,
-                        exact=bool(prompt_tokens), save=_saver(motet))
+                        exact=bool(prompt_tokens), save=output_saver(motet))
     logger.warning("agentic_loop_prompt_too_long", model_provider=provider, model_name=model, window=window,
                    prompt_tokens=prompt_tokens, limit=limit, outputs_cleared=result.cleared,
                    turns_cut=result.turns_cut, tokens=result.tokens, retried=result.changed,
@@ -209,4 +212,4 @@ def refit_after_refusal(motet: Any, data: Any, tools: Optional[List[Any]], refus
     return _estimate(data, tools) if result.changed else None
 
 
-__all__ = ["fit_before_call", "note_model_call", "refit_after_refusal"]
+__all__ = ["fit_before_call", "note_model_call", "output_saver", "refit_after_refusal"]

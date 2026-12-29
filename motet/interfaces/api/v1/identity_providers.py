@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-28
 
 Description:
     REST API for the identity providers an organization trusts. A provider
@@ -16,11 +16,14 @@ Description:
 
     The organization's admin lists, adds, changes, disables and deletes
     providers here. Each change is one row in the organization's Audit.
+    The admin also lists the people a provider has signed in, a page at a
+    time, most recently seen first.
 
 Dependencies:
     - fastapi: Router and HTTP exceptions
     - motet.core.security.identity_provider_admin: the changes and their checks
     - motet.core.security.identity_providers: the record
+    - motet.core.security.principal_directory: the people a provider signed in
     - motet.interfaces.api.shared.auth: require_tenant_admin
     - motet.interfaces.api.shared.scope: the manage-app tenant selector (``tenant_id`` query)
 
@@ -34,14 +37,20 @@ Notes:
       with neither: then its key endpoint is read from the issuer's OpenID
       configuration
     - Deleting needs the provider disabled first
+    - A provider's people are the principals the API has authenticated with
+      its tokens; someone the provider has issued a token to who has not
+      called Motet is not among them. A deleted provider's people stay
+      listed under its id
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Callable, Dict, List, Optional
+import base64
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from pydantic.config import JsonDict
 import structlog
@@ -58,8 +67,10 @@ from ....core.security.identity_providers import (
     IdentityProvider,
     IdentityProviderConflict,
     IdentityProviderInvalid,
+    PROVIDER_ID_PATTERN,
     get_identity_provider_record,
 )
+from ....core.security.principal_directory import MAX_PROVIDER_PEOPLE_PAGE, PrincipalEntry, get_principal_directory
 from ....core.types import Principal
 
 logger = structlog.get_logger(__name__)
@@ -213,6 +224,60 @@ class IdentityProviderListResponse(BaseModel):
                            json_schema_extra={"example": "acme"})
 
 
+class ProviderPerson(BaseModel):
+    """One person an identity provider signed in."""
+
+    principal_id: str = Field(..., description="Their id in Motet: idp:{provider_id}:{the token's sub}",
+                              json_schema_extra={"example": "idp:portal:user-8841"})
+    display_name: str = Field(default="", description="Their name, from the provider's name claim; empty when none is kept",
+                              json_schema_extra={"example": "Ada Lovelace"})
+    first_seen_at: Optional[str] = Field(None, description="When they first called Motet (ISO 8601)",
+                                         json_schema_extra={"example": "2026-12-07T12:00:00+00:00"})
+    last_seen_at: Optional[str] = Field(None, description="When they last called Motet (ISO 8601), to within 5 minutes",
+                                        json_schema_extra={"example": "2026-12-28T09:30:00+00:00"})
+
+
+class ProviderPeopleResponse(BaseModel):
+    """A page of the people an identity provider signed in, most recently seen first."""
+
+    tenant_id: str = Field(..., description="The organization", json_schema_extra={"example": "acme"})
+    provider_id: str = Field(..., description="The provider", json_schema_extra={"example": "portal"})
+    people: List[ProviderPerson] = Field(default_factory=list, description="This page's people")
+    total: int = Field(..., description="How many people the provider has signed in",
+                       json_schema_extra={"example": 1284})
+    next_cursor: Optional[str] = Field(
+        None, description="Pass as cursor to read the next page; absent on the last page",
+        json_schema_extra={"example": "MjAyNi0xMi0yOFQwOTozMDowMCswMDowMAppZHA6cG9ydGFsOnVzZXItODg0MQ"})
+
+
+def _cursor(entry: PrincipalEntry) -> Optional[str]:
+    """The opaque position after ``entry``: its last-seen time and id."""
+    if entry.last_seen_at is None:
+        return None
+    raw = f"{entry.last_seen_at.isoformat()}\n{entry.principal_id}".encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _position(cursor: Optional[str]) -> Optional[Tuple[datetime, str]]:
+    """A cursor's (last seen, id), or 400 when it is not one this API gave."""
+    if not cursor:
+        return None
+    try:
+        seen, _, principal_id = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode().partition("\n")
+        if not principal_id:
+            raise ValueError("no id")
+        return datetime.fromisoformat(seen), principal_id
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="cursor is not one this API returned") from exc
+
+
+def _person(entry: PrincipalEntry) -> ProviderPerson:
+    return ProviderPerson(
+        principal_id=entry.principal_id, display_name=entry.display_name,
+        first_seen_at=entry.first_seen_at.isoformat() if entry.first_seen_at else None,
+        last_seen_at=entry.last_seen_at.isoformat() if entry.last_seen_at else None)
+
+
 def _response(provider: IdentityProvider) -> IdentityProviderResponse:
     return IdentityProviderResponse(**provider.to_dict())
 
@@ -342,3 +407,55 @@ async def delete_identity_provider(
     tenant_id = require_tenant_admin(principal, scope.tenant_id)
     await _run("delete", tenant_id, lambda: delete_provider(tenant_id, provider_id, actor=str(principal.id)))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/{provider_id}/people",
+    summary="List the people an identity provider signed in",
+    description=(
+        "The people who have called Motet with this provider's tokens, most recently seen first, a page "
+        "at a time (organization admin). A person the provider has issued a token to who has not called "
+        "Motet is not listed."
+    ),
+    response_model=ProviderPeopleResponse,
+    responses={
+        200: {"description": "A page of the provider's people"},
+        400: {"description": "The provider id or the cursor is malformed"},
+        401: {"description": "Authentication required"},
+        403: {"description": "Organization admin required"},
+        503: {"description": "The people directory is unavailable"},
+    },
+)
+async def list_provider_people(
+    provider_id: str,
+    limit: int = Query(50, ge=1, le=MAX_PROVIDER_PEOPLE_PAGE, description="People per page",
+                       json_schema_extra={"example": 50}),
+    cursor: Optional[str] = Query(None, description="The next_cursor of the previous page",
+                                  json_schema_extra={"example": None}),
+    scope: ManageAppScope = Depends(get_manage_app_scope),
+    principal: Principal = Depends(get_authenticated_principal),
+) -> ProviderPeopleResponse:
+    """Return one page of the people a provider signed in, and how many there are in all."""
+    tenant_id = require_tenant_admin(principal, scope.tenant_id)
+    if not PROVIDER_ID_PATTERN.fullmatch(provider_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="provider_id is 1 to 40 characters of a-z, 0-9 and '-'")
+    before = _position(cursor)
+
+    def read() -> Tuple[List[PrincipalEntry], int]:
+        directory = get_principal_directory()
+        # One more than the page, to know whether another page follows.
+        return (directory.provider_people(tenant_id, provider_id, limit=limit + 1, before=before),
+                directory.provider_people_count(tenant_id, provider_id))
+
+    try:
+        entries, total = await asyncio.to_thread(read)
+    except Exception as exc:
+        logger.error("identity_provider_people_read_failed", tenant_id=tenant_id, provider_id=provider_id,
+                     error=str(exc), error_type=type(exc).__name__, exc_info=True)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="The provider's people could not be read") from exc
+    page = entries[:limit]
+    return ProviderPeopleResponse(
+        tenant_id=tenant_id, provider_id=provider_id, people=[_person(e) for e in page], total=total,
+        next_cursor=_cursor(page[-1]) if len(entries) > limit and page else None)

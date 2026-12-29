@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-25
 
 Description:
     Keeps a turn's prompt within what its model takes. Three parts:
@@ -26,7 +26,8 @@ Description:
     - **Cleared tool outputs.** Before each model call, when the
       calibrated estimate of the prompt passes the turn's prompt limit
       (``prompt_limit``: 80% of the model's context window, and no more
-      than its first price step), the turn's own older tool outputs are
+      than its first price step), older tool outputs (the turn's own, and
+      earlier turns' results that a sub-agent's history holds in full) are
       replaced by a stub, oldest first, until the prompt is at most 60% of
       the limit. The newest round's outputs and outputs under 2,000
       characters are kept. An output with no stored copy is saved to the
@@ -67,8 +68,9 @@ Usage:
 Notes:
     - A tool message whose output went to the artifact store carries the
       id in ``metadata["artifact_id"]`` (set where the loop appends it).
-    - Stored history (messages with ``TURN_SEQUENCE_KEY``) is never
-      cleared: its tool results are already 200-character previews.
+    - ``left_out_output_text`` is the stub the history budget puts in place of
+      a stored turn's result (``token_budget``). A chat's stored results are
+      previews, under ``CLEAR_MIN_CHARS``, so neither replaces them.
     - The ratio is clamped to 0.5..3.0 and rounded to two places, so a
       small change does not move the history's cut.
 """
@@ -80,6 +82,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
+from ...types import TOOL_ARTIFACT_KEY
 from .token_budget import (
     EARLIER_TURNS_SOURCE,
     HISTORY_BLOCK_TURNS,
@@ -94,8 +97,6 @@ from .token_budget import (
 TOKEN_CALIBRATION_KEY = "token_calibration"
 #: ``metadata`` key of a tool message whose output was cleared.
 CLEARED_KEY = "output_cleared"
-#: ``metadata`` key of a tool message's stored output (the artifact store).
-TOOL_ARTIFACT_KEY = "artifact_id"
 #: ``metadata`` key of a tool message whose output may not be stored (a sensitive or deny-listed tool).
 NO_STORE_KEY = "no_store"
 PROMPT_LIMIT_WINDOW_SHARE = 0.8
@@ -280,18 +281,63 @@ def _sequence(msg: Any) -> Optional[int]:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def is_large_output(msg: Any) -> bool:
+    """Whether ``msg`` is a tool output long enough to be worth replacing by a stub, and is not one yet."""
+    return (getattr(msg, "role", None) == "tool" and not (getattr(msg, "metadata", None) or {}).get(CLEARED_KEY)
+            and len(getattr(msg, "content", "") or "") >= CLEAR_MIN_CHARS)
+
+
+def _stub_start(msg: Any, why: str) -> Tuple[str, Optional[str]]:
+    """How a tool output's stub opens (the tool, ``why`` the output is gone, its size), and its saved copy's id."""
+    name = getattr(msg, "name", None) or "the tool"
+    size = len(getattr(msg, "content", "") or "")
+    return (f"[Output of {name} {why} ({size:,} characters).",
+            (getattr(msg, "metadata", None) or {}).get(TOOL_ARTIFACT_KEY))
+
+
 def cleared_output_text(msg: Any) -> str:
     """The stub a cleared tool output is replaced by."""
     from motet.core.tools.name_hints import model_tool_name
 
-    name = getattr(msg, "name", None) or "the tool"
-    size = len(getattr(msg, "content", "") or "")
-    artifact_id = (getattr(msg, "metadata", None) or {}).get(TOOL_ARTIFACT_KEY)
-    head = f"[Output of {name} cleared to keep this turn within the model's context ({size:,} characters)."
+    head, artifact_id = _stub_start(msg, "cleared to keep this turn within the model's context")
     if artifact_id:
         return (f"{head} It is stored: call {model_tool_name('core.artifact_read')} with "
                 f"artifact_id \"{artifact_id}\" to read it again; several stored outputs can be read in one step.]")
     return f"{head} Run the tool again if you need it.]"
+
+
+def left_out_output_text(msg: Any) -> str:
+    """The stub a stored turn's tool result is replaced by when the history does not fit."""
+    from motet.core.tools.result_formatting import rest_of_result_hint
+
+    head, artifact_id = _stub_start(msg, "left out of the history to fit")
+    return f"{head} {rest_of_result_hint(artifact_id)}]"
+
+
+def left_out_arguments(arguments_json: str) -> str:
+    """A stored call's arguments for a history that does not fit: valid JSON, each long text cut to its start.
+
+    The short values (a path, a query) stay, so a later turn still sees what the call was about.
+    """
+    from motet.core.tools.result_formatting import HISTORY_RESULT_CHARS
+
+    def cut(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {name: cut(item) for name, item in value.items()}
+        if isinstance(value, list):
+            return [cut(item) for item in value]
+        if isinstance(value, str) and len(value) > HISTORY_RESULT_CHARS:
+            return (f"{value[:HISTORY_RESULT_CHARS]}... [the rest of these {len(value):,} characters was sent, and is "
+                    "left out of the history to fit]")
+        return value
+
+    try:
+        text = json.dumps(cut(json.loads(arguments_json)), ensure_ascii=False)
+    except ValueError:
+        text = ""
+    if text and len(text) < CLEAR_MIN_CHARS:
+        return text
+    return json.dumps({"left_out": f"{len(arguments_json):,} characters of arguments, to fit the history"})
 
 
 def clearing_notice_text(cleared: int = 0) -> str:
@@ -325,7 +371,9 @@ def has_clearing_notice(messages: List[Any]) -> bool:
 
 
 def _clearable(messages: List[Any], *, everything: bool = False) -> List[int]:
-    """Indexes of the turn's own tool outputs that may be cleared, oldest first (never the newest round's).
+    """Indexes of the tool outputs that may be cleared, oldest first (never the newest round's).
+
+    A sub-agent's history holds earlier turns' results in full, so those are cleared with the turn's own.
 
     An output that may not be stored (``NO_STORE_KEY``) is cleared only when
     ``everything`` (the retry after a refusal), since nothing could bring it
@@ -334,16 +382,24 @@ def _clearable(messages: List[Any], *, everything: bool = False) -> List[int]:
     last_assistant = max((i for i, m in enumerate(messages) if getattr(m, "role", None) == "assistant"), default=-1)
     out = []
     for index, msg in enumerate(messages[:max(last_assistant, 0)]):
-        metadata = getattr(msg, "metadata", None) or {}
-        if (getattr(msg, "role", None) == "tool" and _sequence(msg) is None and not metadata.get(CLEARED_KEY)
-                and (everything or not metadata.get(NO_STORE_KEY))
-                and len(getattr(msg, "content", "") or "") >= CLEAR_MIN_CHARS):
+        if is_large_output(msg) and (everything or not (getattr(msg, "metadata", None) or {}).get(NO_STORE_KEY)):
             out.append(index)
     return out
 
 
 #: Saves outputs about to be cleared; returns each one's artifact id (None when it could not be saved).
 SaveOutputs = Callable[[List[Any]], List[Optional[str]]]
+
+
+def save_copies(outputs: List[Any], save: SaveOutputs) -> None:
+    """Save those of ``outputs`` that have no saved copy and may be stored; each one's id goes on its message."""
+    unsaved = [m for m in outputs if not (getattr(m, "metadata", None) or {}).get(TOOL_ARTIFACT_KEY)
+               and not (getattr(m, "metadata", None) or {}).get(NO_STORE_KEY)]
+    if not unsaved:
+        return
+    for msg, artifact_id in zip(unsaved, save(unsaved)):
+        if artifact_id:
+            msg.metadata = {**(msg.metadata or {}), TOOL_ARTIFACT_KEY: artifact_id}
 
 
 def _clear(messages: List[Any], tokens: int, *, target: int, ratio: float, everything: bool,
@@ -358,12 +414,8 @@ def _clear(messages: List[Any], tokens: int, *, target: int, ratio: float, every
         chosen.append(msg)
     if not chosen:
         return 0, tokens
-    unsaved = [m for m in chosen if not (getattr(m, "metadata", None) or {}).get(TOOL_ARTIFACT_KEY)
-               and not (getattr(m, "metadata", None) or {}).get(NO_STORE_KEY)]
-    if unsaved and save is not None:
-        for msg, artifact_id in zip(unsaved, save(unsaved)):
-            if artifact_id:
-                msg.metadata = {**(msg.metadata or {}), TOOL_ARTIFACT_KEY: artifact_id}
+    if save is not None:
+        save_copies(chosen, save)
     for msg in chosen:
         msg.content = cleared_output_text(msg)
         msg.content_parts = None
@@ -439,7 +491,7 @@ __all__ = [
     "CLEARED_KEY", "CLEARING_NOTICE_PREFIX", "CLEAR_MIN_CHARS", "FitResult",
     "clearing_notice_text", "has_clearing_notice", "NO_STORE_KEY", "PROMPT_TOO_LONG_CODE", "SaveOutputs", "RETRY_WINDOW_SHARE",
     "TOKEN_CALIBRATION_KEY", "TOOL_ARTIFACT_KEY", "calibration_ratio", "calibration_window", "cleared_output_text",
-    "context_window", "first_price_step", "fit_prompt", "is_prompt_too_long", "model_key",
-    "note_call", "note_window", "prompt_limit", "stored_calibration", "tools_tokens", "turn_calibration",
+    "context_window", "first_price_step", "fit_prompt", "is_large_output", "is_prompt_too_long", "model_key",
+    "note_call", "note_window", "prompt_limit", "save_copies", "stored_calibration", "tools_tokens", "turn_calibration",
     "window_from_refusal",
 ]

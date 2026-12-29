@@ -158,15 +158,19 @@ The backend's verbs are the seat's outcomes, and every answer carries the
   never quiesced is ended without a snapshot (`discarded`), except a
   workspace or tenant Valkey, whose state is its volume: the host keeps and
   pushes the volume and the record stays `stopped`
-  (`quiesce_timeout_stopped`), so the next start is on its data, less what
-  the guest had not yet written to the volume; a tenant Valkey
+  (`quiesce_timeout_stopped`), so the next start is on its data: what was
+  written before the host asked (the guest syncs as soon as it sees the
+  request), less what was written afterwards and not yet synced; a tenant Valkey
   its gateway's clients still use answers `busy` unless `force`. It needs
   `HIBERNATE`.
 - `stop_seat(seat, tenant_id=, force=)` ends the seat's compute. A seat
   with a named volume is `stopped` (on Firecracker the host holds the
   volume when asked with `keep_volume` and answers `outcome: stopped`; a
-  host that does not is recorded as a discard; on Docker its container is
-  stopped and kept, the record naming it in `fields["container"]`); any
+  host that does not is recorded as a discard; before it ends the VM the
+  Firecracker host has the guest quiesce, which writes its disks, and goes
+  on without it after 30 s ([seats.md](./seats.md), Invariants); on Docker
+  its container is stopped and kept, the record naming it in
+  `fields["container"]`); any
   other seat is `discarded`, its record going and the seats it owned with
   it. On Docker a Compose worker, which has no seat record, is
   `docker stop`-ped as Compose would and answers `discarded` with note
@@ -417,20 +421,50 @@ and recuts the goldens after, and a seat drained or restored in between
 meets an agent mid-change or the previous build. The observation's
 `stale_goldens` says so (Docker reports none); a host that lists any, or
 does not report them, waits, and the roll status names it and why.
+A seat built on other slot addresses than the host's new agent gives its
+slot is not kept through the agent's restart: the agent ends it
+([firecracker-host.md](./firecracker-host.md), Size classes, slots and
+admission). The deploy reads the host for such seats before it installs
+the agent and has the platform sleep their tenants
+(`python -m motet.core.distributed.seats.host_sleep <seat ids>`: each
+owning tenant through `tenant_idle.sleep_tenant`, every seat released on
+its usual path and its Valkey last, under one hold of its seat lock;
+blanks discarded; a Valkey its plan keeps awake sleeps too, and the deploy
+wakes it again when the host step ends, failed or not). It reads the host
+again and stops, the host untouched, when one still runs or a seat's record
+cannot be read; the install script asks the installed agent once more
+right before the restart (`motet-firecracker seats-off-layout`). Nothing
+holds a slept tenant asleep, and a seat's record is written at the end of
+its start, so a seat still starting at that last check is ended.
+
 `imf.seats.roll` (platform worker, every 15 s,
-`motet/core/distributed/seats/roll.py`) replaces them without cutting work
-in flight, per tenant:
+`motet/core/distributed/seats/roll.py`) replaces them, per tenant, once
+their running commands ended or have had 300 s (`BUSY_WAIT_S`, the time
+limit of a model call and of a tool call):
 
 | Seat | How it rolls |
 |---|---|
-| Worker | Surge, then drain: a new worker is ensured first (it starts on the host's build: the tenant's snapshot is stale, so a blank is claimed), then the old one leaves routing and its hibernate drains it (`MOTET_FC_DRAIN_TIMEOUT`); its record goes, since its snapshot is the older build. One per tenant per pass; a replacement that cannot start keeps the old worker |
-| Bundle seat | Drained by its hibernate and started again, from the golden; commands that arrive meanwhile wait on its stream. A drain that fails puts the seat back in routing when its host still runs it; when the host cannot say, the seat stays out, and the next ensure of it (a call for the bundle) drains and starts it again rather than waiting for a row |
-| Media seat | Drained by its hibernate (`drain_side_seat`) and not started again: the next media command wakes it on the host's build, from the golden |
+| Worker | Surge, then drain: a new worker is ensured first (it starts on the host's build: the tenant's snapshot is stale, so a blank is claimed), then the old one leaves routing (`terminating`), and once it runs no command its hibernate drains it (`MOTET_FC_DRAIN_TIMEOUT`); its record goes, since its snapshot is the older build. One replacement started per tenant per pass; one that cannot start keeps the old worker |
+| Bundle seat | At a moment it runs no command (it stays in routing until then: nothing stands in for it), drained by its hibernate and started again, from the golden; commands that arrive meanwhile wait on its stream. A drain that fails puts the seat back in routing when its host still runs it; when the host cannot say, the seat stays out, and the next ensure of it (a call for the bundle) drains and starts it again rather than waiting for a row |
+| Media seat | At such a moment, drained by its hibernate (`drain_side_seat`) and not started again: the next media command wakes it on the host's build, from the golden |
 | Device broker seat | Drained the same way; its devices stay connected to the relay, and the next device call wakes it |
-| Workspace seat | Released with `keep_memory` (hibernated with managed processes running, else stopped); it wakes on the host's build at its next use, its volume kept |
-| MCP server seat | Once its tenant has no command in flight (reported `waiting` until then): released with `keep_memory` false (discarded: its snapshot is the older build's). The next call's ensure starts it on the host's build, from the golden |
+| Workspace seat | Once its tenant has no command in flight, since a stop ends the call it runs at once (which command uses a workspace is not recorded): released with `keep_memory` (hibernated with managed processes running, else stopped); it wakes on the host's build at its next use, its volume kept |
+| MCP server seat | Once its tenant has no command in flight, with no limit to the wait: released with `keep_memory` false (discarded: its snapshot is the older build's). The next call's ensure starts it on the host's build, from the golden |
 | A seat of a role this build does not run | Stopped and its record retired (`seat_roll_unknown_role_discarded`): a record written by an earlier build for a role with no guest runtime |
 | Blank | Terminated; the pool refills from the new golden |
+
+**The wait.** A pass does not sit through it: a busy seat is reported
+`waiting` and the next pass looks again, so one tenant's long command holds
+up no other tenant. What a seat runs is its roster row's live count
+(`active_commands`). When a wait began is kept in the registry for the
+seat's run (`begin_roll_wait`, one hour), so a platform restart goes on with
+it, and a worker that is already waiting gets no second replacement. A
+waiting worker's commands count as its tenant's (`tenant_activity`), so the
+idle sweep leaves the tenant alone. At most 8 workers wait at once on the
+whole fleet (`MAX_WAITING_WORKERS`), each beside its replacement; past that,
+a busy worker serves on the older build until one is done or it is idle. A command still running when the wait ends
+(`seat_roll_wait_ended_busy`) has the seat's own drain left (60 s), then
+fails; in a workspace it is ended at once. A forced release has no such wait.
 
 A drain that gives up on a command fails and acknowledges it, as an idle
 hibernate does. The replacement worker is `core.ensure_tenant_seat` sent as

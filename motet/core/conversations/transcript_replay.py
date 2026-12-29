@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-26
 
 Description:
     Helpers for replaying canonical conversation_transcript memories into
@@ -31,10 +31,12 @@ Description:
 
     message_to_history_item returns only user and assistant messages: system
     prompts and skill text, and tool results (raw tool output, error text,
-    internal meta), never reach a client. A turn's tools show as the
-    assistant item's ``tool_summaries``. The model's context is rendered
+    internal meta), never reach a client. Nor do the steps of a sub-agent's
+    run that its reply's row keeps (``RUN_STEP_KEY``). A turn's tools show as
+    the assistant item's ``tool_summaries``. The model's context is rendered
     from the same transcript rows by prepare_context, not from these items,
-    so it keeps the tool messages.
+    so it keeps the tool messages. A call of a sub-agent's run that an
+    earlier row holds with the same result is rendered once.
 
     load_root_turn_tail reads, once per turn, the metadata the newest root
     turn stored on its assistant message (the pending-action marker, the
@@ -96,7 +98,14 @@ import structlog
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, MutableMapping, NamedTuple, Optional, Sequence, Tuple
 
 from motet.core.conversations.started import BRIEF_METADATA_KEY, without_note
-from motet.core.types import INBOX_METADATA_KEY, SENDER_AGENT, SENDER_PARENT, SENDER_RUNTIME, is_inbox_message
+from motet.core.types import (
+    INBOX_METADATA_KEY,
+    RUN_STEP_KEY,
+    SENDER_AGENT,
+    SENDER_PARENT,
+    SENDER_RUNTIME,
+    is_inbox_message,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -276,7 +285,8 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
         return out
 
     result: List[Tuple[Any, "Message", bool]] = []
-    pending_pre_user_assistants: List[Tuple[Any, "Message", bool]] = []
+    # Each with the tool results that follow it, so they stay together.
+    pending_pre_user_assistants: List[Tuple[Tuple[Any, "Message", bool], List[Tuple[Any, "Message", bool]]]] = []
     i = 0
     n = len(out)
 
@@ -285,8 +295,13 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
         if role == "assistant" and not result:
             # Assistant-only sub-agent rows can precede the first user row
             # (their sequence is reserved first): attach them to that turn.
-            pending_pre_user_assistants.append(out[i])
+            entry, attached = out[i], []
             i += 1
+            if _message_has_tool_calls(entry[1]):
+                while i < n and getattr(out[i][1], "role", None) == "tool":
+                    attached.append(out[i])
+                    i += 1
+            pending_pre_user_assistants.append((entry, attached))
             continue
         if role != "user":
             result.append(out[i])
@@ -301,10 +316,10 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
         # Each entry is (assistant_tuple, attached_tool_tuples).
         root_entries: List[
             Tuple[Tuple[Any, "Message", bool], List[Tuple[Any, "Message", bool]]]
-        ] = [(e, []) for e in pending_pre_user_assistants if e[2]]
+        ] = [(e, tools) for e, tools in pending_pre_user_assistants if e[2]]
         non_root_entries: List[
             Tuple[Tuple[Any, "Message", bool], List[Tuple[Any, "Message", bool]]]
-        ] = [(e, []) for e in pending_pre_user_assistants if not e[2]]
+        ] = [(e, tools) for e, tools in pending_pre_user_assistants if not e[2]]
         pending_pre_user_assistants = []
         while i < n:
             erole = getattr(out[i][1], "role", None)
@@ -330,9 +345,61 @@ def _order_turn_messages(out: List[Tuple[Any, "Message", bool]]) -> List[Tuple[A
             result.extend(attached_tools)
 
     # No user ever appeared; keep any buffered assistant rows in original order.
-    if pending_pre_user_assistants:
-        result.extend(pending_pre_user_assistants)
+    for entry, attached in pending_pre_user_assistants:
+        result.append(entry)
+        result.extend(attached)
     return result
+
+
+def _without_repeated_steps(out: List[Tuple[Any, "Message", bool]],
+                            conversation_id: str) -> List[Tuple[Any, "Message", bool]]:
+    """``out`` without a sub-agent run's calls that an earlier row holds already, with their results.
+
+    A resumed run whose earlier rows could not be read stores the calls it repeats a second time
+    (``transcript_storage.not_stored_yet``), and a provider refuses two calls with one id. A call is left out
+    only when an earlier row has its id, tool, arguments and result, so nothing the model read is lost: the same
+    call made again with another result is a call of its own.
+    """
+    earlier: set = set()
+    in_row: set = set()
+    row: Any = None
+    kept: List[Tuple[Any, "Message", bool]] = []
+    dropped = 0
+    i, n = 0, len(out)
+    while i < n:
+        entry = out[i]
+        message = entry[1]
+        metadata = getattr(message, "metadata", None) or {}
+        if metadata.get(TURN_SEQUENCE_KEY) != row:
+            row = metadata.get(TURN_SEQUENCE_KEY)
+            earlier |= in_row
+            in_row = set()
+        calls = (getattr(message, "tool_calls_canonical", None) or []) if metadata.get(RUN_STEP_KEY) else []
+        i += 1
+        if getattr(message, "role", None) != "assistant" or not calls:
+            kept.append(entry)
+            continue
+        results: List[Tuple[Any, "Message", bool]] = []
+        while i < n and getattr(out[i][1], "role", None) == "tool":
+            results.append(out[i])
+            i += 1
+        text = {getattr(r[1], "tool_call_id", None): getattr(r[1], "content", None) for r in results}
+        keys = {call.call_id: (call.call_id, call.tool_name, call.arguments_json, text.get(call.call_id))
+                for call in calls}
+        repeated = {call_id for call_id, key in keys.items() if call_id in text and key in earlier}
+        in_row |= set(keys.values())
+        if not repeated:
+            kept.append(entry)
+            kept.extend(results)
+            continue
+        dropped += len(repeated)
+        left = [call for call in calls if call.call_id not in repeated]
+        if left:
+            kept.append((entry[0], message.model_copy(update={"tool_calls_canonical": left}), entry[2]))
+            kept.extend(r for r in results if getattr(r[1], "tool_call_id", None) not in repeated)
+    if dropped:
+        logger.warning("transcript_replay_repeated_calls_left_out", conversation_id=conversation_id, calls=dropped)
+    return kept
 
 
 def _rows_by_sequence(rows: List[Any]) -> List[Any]:
@@ -598,7 +665,7 @@ def render_transcript_rows(motet: Any, conversation_id: str, memories: List[Any]
             conversation_id=conversation_id,
             unreadable_turns=unreadable_turns,
         )
-    out = _order_turn_messages(out)
+    out = _order_turn_messages(_without_repeated_steps(out, conversation_id))
     return [(created_at, msg) for created_at, msg, _ in out]
 
 
@@ -663,6 +730,8 @@ def message_to_history_item(msg: Any, created_at: Any) -> dict | None:
     """
     if getattr(msg, "role", None) not in HISTORY_ROLES:
         return None
+    if (getattr(msg, "metadata", None) or {}).get(RUN_STEP_KEY) and not _display_thinking_text(msg):
+        return None  # a step of a sub-agent's run, kept for its later turns: the reply shows what it said
     sent = (getattr(msg, "metadata", None) or {}).get(INBOX_METADATA_KEY) or {}
     if sent.get("sender") == SENDER_RUNTIME:
         return None  # the result of work the turn had started: its card shows it

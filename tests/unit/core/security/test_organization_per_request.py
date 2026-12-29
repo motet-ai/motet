@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-18
+Last Modified: 2026-12-28
 
 Description:
     One sign-in lists every organization the person belongs to; each
@@ -274,13 +274,18 @@ def test_a_service_account_naming_another_organization_is_refused(client: TestCl
     ("deploy", "/whoami", 403),
     ("api", "/api/v1/chat", 200),
     ("api", "/api/v1/deploy/packages", 200),
+    ("cost", "/api/v1/cost/people", 200),
+    ("cost", "/api/v1/chat", 403),
+    ("erase", "/api/v1/cost/people", 403),
+    ("erase", "/api/v1/identity/me", 200),
 ])
 def test_a_service_accounts_scope_decides_the_routes_it_reaches(client: TestClient, scope: str, path: str,
                                                                   status: int) -> None:
     from motet.core.security.service_accounts import ServiceAccountToken
 
     app = client.app
-    for route in ("/api/v1/deploy/packages", "/api/v1/deploy", "/api/v1/chat", "/api/v1/deployments-elsewhere"):
+    for route in ("/api/v1/deploy/packages", "/api/v1/deploy", "/api/v1/chat", "/api/v1/deployments-elsewhere",
+                  "/api/v1/cost/people"):
         app.add_api_route(route, lambda principal=Depends(get_authenticated_principal): {"ok": True})
     token = ServiceAccountToken(
         id="sah_1", name="ci", principal_id="service-account:ci", tenant_id="acme", project_id="default",
@@ -294,7 +299,8 @@ def test_a_service_accounts_scope_decides_the_routes_it_reaches(client: TestClie
         answer = client.get(path, headers={"Authorization": "Bearer sa_x"})
     assert answer.status_code == status, answer.text
     if status == 403:
-        assert "scope is 'deploy'" in answer.json()["detail"]
+        reach = {"deploy": "the deploy routes", "cost": "the cost reads", "erase": "deleting all of a person's data"}
+        assert f"scope is '{scope}': it can call only {reach[scope]}" in answer.json()["detail"]
 
 
 def test_the_tenant_mapping_runs_once_per_request_not_per_membership(

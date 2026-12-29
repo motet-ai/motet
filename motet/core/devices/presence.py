@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-06
+Last Modified: 2026-12-28
 
 Description:
     A device tool is shown to the model only when the person the turn runs
@@ -45,7 +45,11 @@ Description:
     it and the device answers for itself). ``drop_unoffered`` takes device
     tools the person cannot use out of a list of tool names or schemas;
     ``drop_unoffered_for`` does it for the person a command context runs
-    for.
+    for. ``note_unoffered`` is the same for search results: the first
+    device tool taken out stays as its name and a note (no description or
+    schema) that says no device is connected and how the person connects
+    one, or that their device does not share it, so the model can tell
+    the person instead of saying no such tool exists.
 
 Dependencies:
     - motet.core.distributed.redis_manager: the Valkey client
@@ -58,6 +62,7 @@ Usage:
     write_refusal("acme", "dev_1", "its motet-device 0.4 speaks device interface 2 ...")   # broker, at a refused ready
     names = drop_unoffered(names, tenant_id="acme", principal_id="alice")  # a turn's tool list
     schemas = drop_unoffered_for(motet, schemas, name_of=tool_schema_name)  # the context's person
+    results = note_unoffered(results, tenant_id="acme", principal_id="alice")  # core.tools_search
 
 Notes:
     - The relay's ping interval must stay well under
@@ -82,6 +87,20 @@ from motet_sdk.link.device import DEVICE_TOOL_NAMES, device_tool_name
 logger = structlog.get_logger(__name__)
 
 ONLINE_FRESH_SECONDS = 120.0
+
+#: What a search result says in place of a device tool when the person has no device connected.
+NOT_CONNECTED_NOTE = (
+    "This tool acts on the person's own computer, and no device of theirs is connected, so it cannot run. "
+    "If that is what they want, tell them they can connect their computer with one command of the Motet command "
+    "line, `motet device connect` (it asks what to share; or pass --share <folder>, --exec, --clipboard or "
+    "--processes for what agents may use)."
+)
+#: The same when a device is connected and does not share what the tool needs.
+NOT_SHARED_NOTE = (
+    "This tool acts on the person's own computer, and their connected device does not share what it needs, so it "
+    "cannot run. If that is what they want, tell them they can turn it on with `motet device configure` "
+    "(--share <folder>, --exec, --clipboard or --processes); the running device restarts with the change."
+)
 LAST_USED_TTL_SECONDS = 7 * 24 * 3600
 _T = TypeVar("_T")
 
@@ -268,13 +287,47 @@ def drop_unoffered(items: List[_T], *, tenant_id: Optional[str], principal_id: O
     return [item for item in items if name_of(item) not in DEVICE_TOOL_NAMES or name_of(item) in visible]
 
 
+def note_unoffered(items: List[Dict[str, Any]], *, tenant_id: Optional[str],
+                   principal_id: Optional[str]) -> List[Dict[str, Any]]:
+    """``items`` (search results with a ``name``) with the unoffered device tools cut to one note.
+
+    The first device tool the person has no connected device for keeps its
+    place as ``{"name", "unavailable": True, "note"}``, with its type and
+    score; the others are dropped. When presence cannot be read every device
+    tool is dropped and none is noted, as ``drop_unoffered`` does.
+    """
+    def name_of(item: Any) -> str:
+        return str(item.get("name") or "") if isinstance(item, dict) else ""
+
+    if not any(name_of(item) in DEVICE_TOOL_NAMES for item in items):
+        return items
+    try:
+        visible = visible_device_tools(tenant_id or "", principal_id or "")
+    except Exception as exc:  # presence unread: show no device tool rather than ones that cannot run
+        logger.warning("device_presence_read_failed", tenant_id=tenant_id, error=str(exc),
+                       error_type=type(exc).__name__)
+        return [item for item in items if name_of(item) not in DEVICE_TOOL_NAMES]
+    note = NOT_SHARED_NOTE if visible else NOT_CONNECTED_NOTE
+    out: List[Dict[str, Any]] = []
+    noted = False
+    for item in items:
+        name = name_of(item)
+        if name not in DEVICE_TOOL_NAMES or name in visible:
+            out.append(item)
+        elif not noted:
+            noted = True
+            out.append({**{k: item[k] for k in ("type", "similarity_score") if k in item},
+                        "name": name, "unavailable": True, "note": note})
+    return out
+
+
 def drop_unoffered_for(motet: Any, items: List[_T], *, name_of: Callable[[_T], str] = str) -> List[_T]:
     """``drop_unoffered`` for the person a command context (``motet``) runs for, in its organization."""
     return drop_unoffered(items, tenant_id=getattr(motet, "tenant_id", None),
                           principal_id=getattr(motet, "principal_id", None), name_of=name_of)
 
 
-__all__ = ["Described", "LAST_USED_TTL_SECONDS", "ONLINE_FRESH_SECONDS", "choose_device", "described", "described_from", "drop_unoffered",
+__all__ = ["Described", "LAST_USED_TTL_SECONDS", "NOT_CONNECTED_NOTE", "NOT_SHARED_NOTE", "ONLINE_FRESH_SECONDS", "choose_device", "described", "described_from", "drop_unoffered",
            "drop_unoffered_for", "last_key", "last_used", "mark_online", "note_used", "offers_key", "online_devices",
            "online_key", "refusals", "refused_key", "visible_device_tools", "write_described",
            "write_refusal"]

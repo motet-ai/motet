@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-19
+Last Modified: 2026-12-28
 
 Description:
     Vault Service for the Motet distributed framework: credential storage
@@ -328,7 +328,13 @@ class VaultEncryption:
     def _derive_key(self) -> bytes:
         """The 32-byte AES key for the master key (PBKDF2-HMAC-SHA256, ``MOTET_VAULT_SALT`` or the built-in salt)."""
         salt_hex = os.getenv("MOTET_VAULT_SALT")
-        salt = bytes.fromhex(salt_hex) if salt_hex else b"imf_vault_salt"
+        try:
+            salt = bytes.fromhex(salt_hex) if salt_hex else b"imf_vault_salt"
+        except ValueError as e:
+            logger.error("MOTET_VAULT_SALT is not hexadecimal")
+            raise RuntimeError(
+                "MOTET_VAULT_SALT must be hexadecimal (`openssl rand -hex 16`). Unset it to use the built-in salt."
+            ) from e
         return PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=100000).derive(
             self.master_key.encode())
 

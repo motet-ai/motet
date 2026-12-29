@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-26
 
 Description:
     Unit coverage for ``core.spawn_agents``, the parallel sub-agent fan-out.
@@ -847,6 +847,43 @@ def test_a_task_gets_the_tools_it_declared():
     first, second = _agent_payloads(motet)
     assert "core.http_get_browser" in first.tool_filter_metadata["required_tools"]
     assert "core.artifact_read" in second.tool_filter_metadata["required_tools"]
+
+
+def test_a_shell_brings_its_process_tool_unless_the_parent_may_not_use_it():
+    """A command too long for the shell needs the process tool, and a sub-agent has only what it is given."""
+    motet = _FakeMotet()
+    with patch("motet.core.tools.builtin.spawn_agents.resolve_child_tool_schemas", side_effect=_echo_schemas):
+        _run(motet, [{"instruction": "build it", "tools": ["core.code_shell", "core.web_search"]},
+                     {"instruction": "look it up", "tools": ["core.web_search"]}])
+    builder, reader = _agent_payloads(motet)
+    assert [schema["name"] for schema in builder.tools] == ["core.code_shell", "core.code_process", "core.web_search"]
+    assert [schema["name"] for schema in reader.tools] == ["core.web_search"]
+
+    denied = _FakeMotet(metadata={"tool_filter_metadata": {**DISCOVERY_FILTER, "exclude_tools": ["core.code_process"]}})
+    with patch("motet.core.tools.builtin.spawn_agents.resolve_child_tool_schemas", side_effect=_echo_schemas):
+        _run(denied, [{"instruction": "build it", "tools": ["core.code_shell"]}, "look it up"])
+    builder = _agent_payloads(denied)[0]
+    assert [schema["name"] for schema in builder.tools] == ["core.code_shell"]
+    assert builder.input == "build it"  # told nothing about a tool it does not have
+
+
+def test_only_a_sub_agent_with_company_and_the_shell_is_told_to_keep_long_commands_out_of_it():
+    """A sub-agent its parent waits for alone holds nobody up: its commands belong in the shell."""
+    told = "Other agents are working in this workspace while you do."
+    tools = ["core.code_shell"]
+    with patch("motet.core.tools.builtin.spawn_agents.resolve_child_tool_schemas", side_effect=_echo_schemas):
+        alone = _FakeMotet()
+        _run(alone, [{"instruction": "run the tests", "tools": tools}])
+        assert _agent_payloads(alone)[0].input == "run the tests"
+
+        together = _FakeMotet()
+        _run(together, [{"instruction": "run the tests", "tools": tools},
+                        {"instruction": "read the docs", "tools": ["core.web_search"]}])
+    first, second = _agent_payloads(together)
+    assert first.input.startswith("run the tests\n\n" + told)
+    assert "core__code_process, not core__code_shell" in first.input and "30 seconds" in first.input
+    assert "timing run, which stays in core__code_shell" in first.input
+    assert second.input == "read the docs"
 
 
 def test_each_task_is_equipped_separately():

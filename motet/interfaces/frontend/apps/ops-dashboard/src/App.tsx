@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-08
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Main application component using Ant Design Layout system:
@@ -152,6 +152,7 @@ import { HandlersPage } from "./pages/HandlersPage";
 import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { OrganizationSettingsPage } from "./pages/OrganizationSettingsPage";
 import { PeoplePage } from "./pages/PeoplePage";
+import { IdentityProvidersPage } from "./pages/IdentityProvidersPage";
 import { ServicesPage } from "./pages/ServicesPage";
 import { PrivacyPage } from "./pages/PrivacyPage";
 import { ConversationsPage } from "./pages/ConversationsPage";
@@ -752,6 +753,14 @@ function AppContent({
               element={
                 <RequireAuthority need="tenant" authority={authority}>
                   <PeoplePage scope={scope} authority={authority} ownTenantId={userTenantId} />
+                </RequireAuthority>
+              }
+            />
+            <Route
+              path="/organization/app-sign-ins"
+              element={
+                <RequireAuthority need="tenant" authority={authority}>
+                  <IdentityProvidersPage scope={scope} authority={authority} ownTenantId={userTenantId} />
                 </RequireAuthority>
               }
             />

@@ -17,10 +17,6 @@ Motet uses a split license model:
   deployer and the Firecracker host agent) is proprietary and available only
   under a written commercial agreement. It is not part of the public releases.
 
-Private invite-only evaluation repositories, including `motet-eval`, are also subject to
-the default [`EVALUATION_TERMS.md`](EVALUATION_TERMS.md) unless a separate signed
-agreement says otherwise.
-
 ## When FSL Is Usually Enough
 
 The FSL runtime license is intended to allow evaluation, internal use, modification for
@@ -37,13 +33,10 @@ FSL grant, such as:
   restriction is unclear.
 - Enterprise procurement terms, warranty, indemnity, support SLAs, or private deployment
   assistance.
-- Source review, pilot access, or prospect evaluation terms under a separate agreement.
-- Additional architecture materials beyond the curated public ADR set, when shared under
-  NDA, pilot, or commercial evaluation terms.
 
 ## Contact
 
-For commercial licensing, pilots, and enterprise evaluations, contact `hello@motet.dev`.
+For commercial licensing and pilots, contact `hello@motet.dev`.
 A commercial agreement is made with Cantina Consulting, Inc.
 
 This document is a business summary, not legal advice. The controlling terms are the

@@ -26,6 +26,7 @@ A tool your team wrote costs nothing by itself; if it calls a model, that call i
 ```bash
 motet cost summary                      # today; --date YYYY-MM-DD for another day
 motet cost summary-by-principal         # each person's spend today
+motet cost people --from 2026-12-01 --to 2026-12-31   # each person's spend over a range, 31 days at most
 motet cost conversation conv-abc
 motet cost seats --days 7
 ```

@@ -5,11 +5,12 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-28
 
 Description:
     CLI for cost tracking — calls /api/v1/cost.
-    Summary, by-principal, usage, budget get/set, events, and seat time
+    Summary, by-principal, spend per person over a range of days, usage,
+    budget get/set, events, and seat time
     (seat-hours, committed GiB-hours, wakes and cold wakes per day, tenant
     and role, and parked workspaces' held storage in GiB-days per day and
     tenant) as tables.
@@ -23,6 +24,7 @@ Dependencies:
 Usage:
     motet cost summary [--date YYYY-MM-DD] [--tenant-id ...]
     motet cost summary-by-principal [--date ...] [--tenant-id ...]
+    motet cost people [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--provider ID] [--principal-id ID] [--all] [--json]
     motet cost usage [--date ...] [--tenant-id ...]
     motet cost budget
     motet cost budget-set [--daily-limit USD] [--monthly-limit USD] [--alert-threshold PCT]
@@ -91,6 +93,48 @@ def summary_by_principal(date: Optional[str], tenant_id: Optional[str], api_url:
         timeout=API_TIMEOUT,
     )
     emit_json(r.json())
+
+
+@cost_group.command("people")
+@click.option("--from", "from_date", help="First UTC day YYYY-MM-DD (default: today)")
+@click.option("--to", "to_date", help="Last UTC day YYYY-MM-DD, included (default: the first day); 31 days at most")
+@click.option("--provider", help="Only the people this identity provider signed in")
+@click.option("--principal-id", help="Only this person")
+@click.option("--limit", type=click.IntRange(1, 500), default=100, show_default=True, help="People a page")
+@click.option("--all", "every", is_flag=True, help="Read every page, not only the first")
+@click.option("--tenant-id", help="Tenant ID (default: current)")
+@json_option(help="Print raw JSON")
+@api_url_option()
+def people(from_date: Optional[str], to_date: Optional[str], provider: Optional[str], principal_id: Optional[str],
+           limit: int, every: bool, tenant_id: Optional[str], as_json: bool, api_url: str) -> None:
+    """Spend per person over a range of days (GET /api/v1/cost/people)."""
+    base = normalize_base_url(api_url)
+    given = {"from": from_date, "to": to_date, "provider": provider, "principal_id": principal_id,
+             "tenant_id": tenant_id}
+    params: Dict[str, Any] = {name: value for name, value in given.items() if value}
+    params["limit"] = str(limit)
+    rows: list = []
+    data: Dict[str, Any] = {}
+    while True:
+        data = api_request("GET", f"{base}/api/v1/cost/people", headers=get_api_headers(), params=dict(params),
+                           timeout=API_TIMEOUT).json()
+        rows.extend(data.get("people") or [])
+        cursor = data.get("next_cursor")
+        if not every or not cursor:
+            break
+        params["cursor"] = cursor
+    if as_json:
+        emit_json({**data, "people": rows})
+        return
+    click.echo(f"Spend per person in {data.get('tenant_id')}, {data.get('from')} to {data.get('to')} (UTC): "
+               f"{len(rows)} of {data.get('total_people', len(rows))} people, "
+               f"${float(data.get('total_cost_usd') or 0):,.4f} in {data.get('total_requests', 0)} calls")
+    for row in rows:
+        unpriced = f", {row['unpriced_requests']} unpriced" if row.get("unpriced_requests") else ""
+        click.echo(f"  • {row.get('principal_id')}: ${float(row.get('cost_usd') or 0):,.4f}, "
+                   f"{row.get('requests', 0)} calls{unpriced}, {row.get('total_tokens', 0):,} tokens")
+    if data.get("next_cursor"):
+        click.echo("More people follow: use --all for every page.")
 
 
 @cost_group.command("usage")

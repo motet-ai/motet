@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     Service account token management for CLI and automation use cases.
@@ -15,8 +15,14 @@ Description:
     Every account has one scope. ``deploy`` (the default) reaches only the
     deploy routes (``/api/v1/deploy`` and below) and ``/api/v1/identity/me``:
     what ``motet deploy`` needs. ``api`` reaches every route a member with
-    its roles may call. A token lives 90 days unless its creator asks for
-    longer, 365 at most.
+    its roles may call. ``cost`` reaches only the cost reads (``GET`` under
+    ``/api/v1/cost``) and ``erase`` only the route that deletes all of a
+    person's data (``POST /api/v1/privacy/people/{id}/delete-all``), each
+    with ``/api/v1/identity/me``: what an application's backend needs to
+    read what its users cost, or to erase one of them, and nothing else. A
+    scope narrows what the account's roles allow; it grants nothing, so an
+    ``erase`` account still needs ``tenant-admin``. A token lives 90 days
+    unless its creator asks for longer, 365 at most.
 
     Tokens also carry OpenAI-compatible facade policy: an optional
     execution mode binding, a model allowlist, and optional force_thinking for
@@ -49,7 +55,7 @@ Usage:
         name="ci-pipeline", tenant_id="acme-corp", project_id="production",
         roles=[], created_by="alice@acme.com", scope="deploy",   # 90 days by default
     )
-    scope_allows(meta.scope, "/api/v1/deploy/upload")  # True; "/api/v1/chat" is False
+    scope_allows(meta.scope, "/api/v1/deploy/upload", "POST")  # True; "/api/v1/chat" is False
     meta = sa_manager.verify_service_account(token)   # authenticates
     meta.id == token_ref(token)                        # the reference
     sa_manager.revoke_service_account(meta.id)         # revoke by reference
@@ -62,7 +68,11 @@ Notes:
       ``motet:auth:service_account:{ref}`` -> tenant, filled together from
       the record on a miss (or the locator ``-`` for an account that is
       missing, revoked or expired), with a backstop TTL. Create and revoke
-      write the record, then drop the copy.
+      write the record, then drop the copy. A create whose copy cannot be
+      dropped (Valkey takes no write) revokes its own row and raises, and
+      ``discard_created`` does the same for a caller that could not read the
+      new account back: the record holds no live row for a token nobody
+      was handed.
     - Revocation is ``revoked_at`` in the record, so a lost Valkey cannot
       bring a revoked account back.
     - ``scope`` is required on every stored account: a row without one does
@@ -79,6 +89,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -122,24 +133,43 @@ def used_key(ref: str) -> str:
     return product_key(f"auth:service_account_used:{ref}")
 
 
-Scope = Literal["deploy", "api"]
+Scope = Literal["deploy", "api", "cost", "erase"]
 SCOPE_DEPLOY: Scope = "deploy"
 SCOPE_API: Scope = "api"
-SCOPES = (SCOPE_DEPLOY, SCOPE_API)
+SCOPE_COST: Scope = "cost"
+SCOPE_ERASE: Scope = "erase"
+SCOPES = (SCOPE_DEPLOY, SCOPE_API, SCOPE_COST, SCOPE_ERASE)
 DEFAULT_EXPIRES_DAYS = 90
 MAX_EXPIRES_DAYS = 365
 # What a ``deploy`` token reaches: the deploy routes, and who it is.
 _DEPLOY_PREFIX = "/api/v1/deploy"
 _DEPLOY_EXACT = frozenset({"/api/v1/identity/me"})
+# What a ``cost`` token reaches: the cost reads. What an ``erase`` token reaches: deleting all of a person's data.
+_COST_PREFIX = "/api/v1/cost"
+_ERASE_PATH = re.compile(r"/api/v1/privacy/people/[^/]+/delete-all")
+_IDENTITY_ME = "/api/v1/identity/me"
+# What each narrow scope reaches, for the refusal a caller reads.
+SCOPE_REACH: Dict[str, str] = {
+    SCOPE_DEPLOY: "the deploy routes",
+    SCOPE_COST: "the cost reads (GET /api/v1/cost/...)",
+    SCOPE_ERASE: "deleting all of a person's data (POST /api/v1/privacy/people/{id}/delete-all)",
+}
 
 
-def scope_allows(scope: str, path: str) -> bool:
-    """True when a token of ``scope`` may call ``path``."""
+def scope_allows(scope: str, path: str, method: str = "GET") -> bool:
+    """True when a token of ``scope`` may send ``method`` to ``path``."""
     if scope == SCOPE_API:
         return True
+    clean = path.rstrip("/") or "/"
+    verb = (method or "GET").upper()
     if scope == SCOPE_DEPLOY:
-        clean = path.rstrip("/") or "/"
         return clean == _DEPLOY_PREFIX or clean.startswith(_DEPLOY_PREFIX + "/") or clean in _DEPLOY_EXACT
+    if clean == _IDENTITY_ME and verb in ("GET", "HEAD"):
+        return scope in (SCOPE_COST, SCOPE_ERASE)
+    if scope == SCOPE_COST:
+        return verb in ("GET", "HEAD") and clean.startswith(_COST_PREFIX + "/")
+    if scope == SCOPE_ERASE:
+        return verb == "POST" and _ERASE_PATH.fullmatch(clean) is not None
     return False
 
 
@@ -152,9 +182,12 @@ class ServiceAccountToken(BaseModel):
     tenant_id: str = Field(..., description="Tenant ID for multi-tenant isolation")
     project_id: Optional[str] = Field(None, description="The project inside the organization the account works in")
     roles: List[str] = Field(default_factory=list, description="Roles assigned to this service account")
-    scope: Literal["deploy", "api"] = Field(
+    scope: Scope = Field(
         ...,
-        description="What the token reaches: deploy (the deploy routes and identity/me only) or api (every route its roles allow)",
+        description=(
+            "What the token reaches: deploy (the deploy routes and identity/me only), api (every route its roles "
+            "allow), cost (the cost reads only) or erase (deleting all of a person's data only)"
+        ),
     )
     created_at: datetime = Field(..., description="Token creation timestamp")
     expires_at: datetime = Field(..., description="Token expiration timestamp")
@@ -414,7 +447,12 @@ class ServiceAccountManager:
             created_at=_utc(token_meta.created_at), expires_at=_utc(token_meta.expires_at),
         ))
         # A cached "no such account" for this reference (never expected) must not outlive the create.
-        self._invalidate(ref)
+        if not self._invalidate(ref):
+            # Valkey takes no write, so the token could not be verified: nobody is handed it, and
+            # a live row for a token nobody holds must not stay in the record.
+            self.discard_created(token)
+            raise RuntimeError("the service account could not be created: its token store takes no write; "
+                               "nothing was kept, try again")
 
         logger.info(
             "Service account created",
@@ -427,6 +465,25 @@ class ServiceAccountManager:
             created_by=created_by,
         )
         return token
+
+    def discard_created(self, token: str) -> bool:
+        """Revoke, in the record, an account whose create did not finish, so no live row is left
+        for a token nobody was handed. Reads nothing from Valkey; drops the copy when it can.
+
+        Returns:
+            True if the record's row is now revoked
+        """
+        ref = token_ref(token)
+        try:
+            revoked = bool(self.record.revoke(ref, datetime.now(timezone.utc)))
+        except Exception as e:
+            logger.error("Service account left in the record after a failed create", token_ref=ref,
+                         error=str(e), error_type=type(e).__name__, exc_info=True)
+            return False
+        self._invalidate(ref)
+        logger.warning("Service account create did not finish; its record row is revoked",
+                       token_ref=ref, revoked=revoked)
+        return revoked
 
     def verify_service_account(
         self, token: str, tenant_id: Optional[str] = None
@@ -517,7 +574,10 @@ __all__ = [
     "REF_PREFIX",
     "SCOPES",
     "SCOPE_API",
+    "SCOPE_COST",
     "SCOPE_DEPLOY",
+    "SCOPE_ERASE",
+    "SCOPE_REACH",
     "ServiceAccountManager",
     "ServiceAccountToken",
     "TOKEN_PREFIX",

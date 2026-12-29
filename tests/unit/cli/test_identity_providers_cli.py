@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-28
 
 Description:
     ``motet identity-providers``: what each command sends to
@@ -55,6 +55,12 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> List[Dict[str, Any]]:
 
     def _request(method: str, url: str, **kwargs: Any) -> _Resp:
         made.append({"method": method, "url": url, **kwargs})
+        if url.endswith("/people"):
+            first = "cursor" not in kwargs["params"]
+            person = {"principal_id": "idp:portal:u1" if first else "idp:portal:u2",
+                      "display_name": "Ada" if first else "", "last_seen_at": "2026-12-28T10:00:00+00:00"}
+            return _Resp({"tenant_id": "acme", "provider_id": "portal", "people": [person], "total": 2,
+                          "next_cursor": "next" if first else None})
         return _Resp({"providers": [PROVIDER], "total": 1, "tenant_id": "acme"} if method == "GET" else PROVIDER)
 
     monkeypatch.setattr("motet_sdk.cli.identity_providers.get_api_headers", lambda: {"Authorization": "Bearer t"})
@@ -112,6 +118,17 @@ def test_update_changes_named_fields_and_zero_clears_a_limit(calls: List[Dict[st
     assert calls[0]["json"] == {"monthly_limit_usd": 0.0, "max_token_seconds": 900}
     nothing = _run("update", "portal")
     assert nothing.exit_code != 0 and "Nothing to change" in nothing.output and len(calls) == 1
+
+
+def test_people_reads_one_page_or_every_page(calls: List[Dict[str, Any]]) -> None:
+    one = _run("people", "portal", "--limit", "1")
+    assert one.exit_code == 0, one.output
+    assert "(1 of 2)" in one.output and "idp:portal:u1 Ada" in one.output and "--all" in one.output
+    assert (calls[0]["method"], calls[0]["url"], calls[0]["params"]) == ("GET", f"{URL}/portal/people", {"limit": "1"})
+    every = _run("people", "portal", "--all", "--tenant-id", "globex")
+    assert "(2 of 2)" in every.output and "idp:portal:u2" in every.output and "--all" not in every.output
+    assert [c["params"] for c in calls[1:]] == [
+        {"tenant_id": "globex", "limit": "50"}, {"tenant_id": "globex", "limit": "50", "cursor": "next"}]
 
 
 def test_disable_enable_and_delete(calls: List[Dict[str, Any]]) -> None:

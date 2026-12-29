@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-25
 
 Description:
     A Docker skill workspace whose install allows ``none`` or some hosts
@@ -24,8 +24,8 @@ Description:
       whose proof fails is closed before anything is read
       (``WORKSPACE_GATE_LINK_REFUSED``). The gate reads one thing on the
       way: a request header's ``upstreams`` (a skill's credentialed
-      upstreams with their values). The proxy takes them, and the header
-      goes on with the names only, so no value enters the workspace
+      upstreams with their values). The proxy takes them at the request's
+      turn, and the workspace gets the names only, so no value enters its
       container. A header's ``delivered`` (a skill's own
       secrets for one exec, ``delivery: env | file``) is the one value that
       goes on to the workspace: its scripts receive it by design. A header's ``intercepts`` (a person's
@@ -34,7 +34,12 @@ Description:
       name and placeholders, the authority's certificate and the hold they
       are (``hold``). A refresh (``refresh``) is taken only while the hold
       it names is the one the proxy holds; otherwise the proxy keeps what
-      it holds and the workspace is told ``stale`` with the hold in force;
+      it holds and the workspace is told ``stale`` with the hold in force.
+      Both wait here for the request's turn: the header goes on with
+      ``take`` and with what they allow (``access_key``), the workspace
+      answers a ``take`` line when the turn comes, and only then does the
+      proxy hold them, so a request that waits changes nothing for the
+      command that runs;
     - **the proxy:** the gate runs the egress proxy
       (``motet_sdk.process.egress_proxy``) on ``egress.sock`` with the
       policy the workspace was minted with (``MOTET_WORKSPACE_NETWORK``:
@@ -87,7 +92,7 @@ import sys
 import ssl
 import tempfile
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 try:
     from motet.core.seat import link as _link
@@ -125,6 +130,7 @@ class WorkspaceGate:
         self.server: Optional[asyncio.AbstractServer] = None
         # The hold the proxy's credentials are (``_server.HOLD_KEY``): a refresh renews it only while it is this one.
         self.hold_id = ""
+        self._held_set = ""  # the credentials held (``intercepts_key``)
 
     def _log(self, level: str, event: str, **fields: Any) -> None:
         tenant_log.emit_egress(event, **fields)
@@ -138,36 +144,53 @@ class WorkspaceGate:
             print(f"{event} host={fields.get('host')} port={fields.get('port')} "
                   f"{fields.get('reason') or fields.get('error') or ''}", flush=True)
 
-    def take_credentials(self, line: bytes) -> bytes:
-        """The header line to relay: a request's ``upstreams`` and ``intercepts`` go to the proxy, and on with no
-        value and no key (an upstream's name; a person's credential's name, placeholders and the authority's
-        certificate). It came over the proven link; a gate with no secret takes nothing."""
+    def relayed(self, line: bytes) -> Tuple[bytes, Dict[str, Any]]:
+        """The header line to relay, and the ``upstreams`` and ``intercepts`` kept here for the request's turn
+        (``take``). The line says what they allow, with no value and no key. It came over the proven link; a gate
+        with no secret takes nothing."""
         try:
             header = json.loads(line)
         except ValueError:
-            return line  # not a header: the workspace answers it
+            return line, {}  # not a header: the workspace answers it
         keys = (_server.UPSTREAMS_KEY, _server.INTERCEPTS_KEY, _server.DELIVERED_KEY)
         if not isinstance(header, dict) or not any(key in header for key in keys):
-            return line
-        upstreams = header.pop(_server.UPSTREAMS_KEY, None)
-        intercepts = header.pop(_server.INTERCEPTS_KEY, None)
+            return line, {}
+        brought = {key: header.pop(key) for key in (_server.UPSTREAMS_KEY, _server.INTERCEPTS_KEY)
+                   if header.get(key) is not None}
         if not self.secret:
             header.pop(_server.DELIVERED_KEY, None)  # no owner proved itself: no value goes on
-            return json.dumps(header).encode("utf-8") + b"\n"
+            return json.dumps(header).encode("utf-8") + b"\n", {}
+        upstreams, intercepts = brought.get(_server.UPSTREAMS_KEY), brought.get(_server.INTERCEPTS_KEY)
         if upstreams is not None:
+            rows = upstreams if isinstance(upstreams, list) else []
+            header[_server.UPSTREAMS_KEY] = [{"name": str(row.get("name"))} for row in rows if isinstance(row, dict)]
+        if isinstance(intercepts, dict):
+            header[_server.INTERCEPTS_KEY] = {
+                _server.ACCESS_KEY: _server.entries_access(intercepts.get("credentials")),
+                _server.REFRESH_KEY: bool(intercepts.get(_server.REFRESH_KEY))}
+        if brought:
+            header[_server.TAKE_KEY] = True
+        return json.dumps(header).encode("utf-8") + b"\n", brought
+
+    def take(self, brought: Dict[str, Any]) -> bytes:
+        """The request's turn: the proxy holds what it brought. The line that tells the workspace, with no value and
+        no key (an upstream's name; a person's credential's name, placeholders and the authority's certificate)."""
+        told: Dict[str, Any] = {}
+        if _server.UPSTREAMS_KEY in brought:
             try:
-                self.proxy.upstreams = parse_upstreams(upstreams or [])
+                self.proxy.upstreams = parse_upstreams(brought[_server.UPSTREAMS_KEY] or [])
             except ValueError as exc:
                 print(f"WORKSPACE_GATE_UPSTREAMS_REFUSED {exc}", flush=True)
                 self.proxy.upstreams = {}
-            header[_server.UPSTREAMS_KEY] = [{"name": name} for name in self.proxy.upstreams]
-        if intercepts is not None:
-            header[_server.INTERCEPTS_KEY] = self._take_intercepts(intercepts)
-        return json.dumps(header).encode("utf-8") + b"\n"
+            told[_server.UPSTREAMS_KEY] = [{"name": name} for name in self.proxy.upstreams]
+        if _server.INTERCEPTS_KEY in brought:
+            told[_server.INTERCEPTS_KEY] = self._take_intercepts(brought[_server.INTERCEPTS_KEY])
+        return json.dumps(told).encode("utf-8") + b"\n"
 
     def _take_intercepts(self, intercepts: Any) -> Dict[str, Any]:
         """Hold a request's credentials of a person in the proxy; what goes on to the workspace has no value and
-        no key. A request that does not parse leaves the proxy holding none.
+        no key. The new set is built before it takes the place of the one held, and the set already held is left
+        as it is. A request that does not parse leaves the proxy holding none.
 
         A refresh of a hold that is no longer the one held is not taken
         (``_server.refresh_taken``): the proxy keeps what it holds and the
@@ -176,13 +199,16 @@ class WorkspaceGate:
         if not _server.refresh_taken(intercepts, self.hold_id):
             print(f"WORKSPACE_GATE_REFRESH_NOT_TAKEN held={self.hold_id[:8]}", flush=True)
             return {_server.STALE_KEY: True, _server.HOLD_KEY: self.hold_id}
-        self.proxy.intercepts, self.hold_id = Intercepts(), ""
         try:
             authority, rows = _server.intercept_parts(intercepts)
-            if rows and not self.key_dir:
-                self.key_dir = tempfile.mkdtemp(prefix="motet-gate-")
-            self.proxy.intercepts = parse_intercepts(rows, key_dir=self.key_dir)
+            held_set = _server.intercepts_key(authority, rows)
+            if held_set != self._held_set:
+                if rows and not self.key_dir:
+                    self.key_dir = tempfile.mkdtemp(prefix="motet-gate-")
+                self.proxy.intercepts = parse_intercepts(rows, key_dir=self.key_dir)
+                self._held_set = held_set
         except ValueError as exc:  # NetworkRefused is one
+            self.proxy.intercepts, self.hold_id, self._held_set = Intercepts(), "", ""
             print(f"WORKSPACE_GATE_INTERCEPTS_REFUSED {exc}", flush=True)
             return {"refused": str(exc)}  # the workspace answers the request with the cause
         self.hold_id = _server.hold_of(intercepts)
@@ -215,11 +241,35 @@ class WorkspaceGate:
             writer.close()
             return
         try:
-            up_writer.write(self.take_credentials(line))
-            await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer))
+            header, brought = self.relayed(line)
+            up_writer.write(header)
+            await asyncio.gather(_pipe(reader, up_writer), self._answers(brought, reader, writer, up_reader, up_writer))
         finally:
             for side in (up_writer, writer):
                 side.close()
+
+    async def _answers(
+        self, brought: Dict[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        up_reader: asyncio.StreamReader, up_writer: asyncio.StreamWriter,
+    ) -> None:
+        """The workspace's lines to the owner. While the gate keeps what the request ``brought``, the workspace
+        sends ``waiting`` lines, then its ``take`` line, which is answered here and not passed on, or a refusal.
+        An owner that went has nothing held for it."""
+        while brought:
+            line = await up_reader.readline()
+            if line and _type_of(line) == _server.TAKE_KEY:
+                if reader.at_eof() or up_writer.is_closing():
+                    return
+                up_writer.write(self.take(brought))
+                break
+            try:
+                writer.write(line)
+                await writer.drain()
+            except (ConnectionError, OSError):
+                return  # the owner went: the relay closes both
+            if not line or _type_of(line) != "waiting":
+                break
+        await _pipe(up_reader, writer)
 
     async def listen(self) -> None:
         os.makedirs(self.net_dir, exist_ok=True)
@@ -232,6 +282,14 @@ class WorkspaceGate:
         if self.server is not None:
             self.server.close()
         self.proxy.close()
+
+
+def _type_of(line: bytes) -> str:
+    try:
+        row = json.loads(line)
+    except ValueError:
+        return ""
+    return str(row.get("type") or "") if isinstance(row, dict) else ""
 
 
 async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

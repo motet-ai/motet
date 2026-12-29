@@ -81,6 +81,7 @@ MOTET_SECURITY_HEADERS_CSP=                  # Override default Content-Security
 MOTET_SECURITY_HEADERS_HSTS_MAX_AGE_SECONDS=31536000  # HSTS max-age
 MOTET_SECURITY_HEADERS_HSTS_INCLUDE_SUBDOMAINS=true   # Add includeSubDomains to HSTS
 MOTET_SECURITY_HEADERS_HSTS_PRELOAD=false    # Add preload to HSTS
+MOTET_DOCS_URL=https://docs.motet.dev        # Where the sign-in page's Docs link, /help and /llms.txt point
 MOTET_CORS_ALLOWED_ORIGINS=                  # Comma-separated; empty = same-origin only
 MOTET_CORS_ALLOW_CREDENTIALS=false
 ```

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "motet"
-version = "0.6.0"
+version = "0.7.0"
 description = "Build the agent, not the platform: Motet runs your team's AI agents, each organization on machines of its own."
 readme = "README.md"
 license = { text = "FSL-1.1-ALv2" }

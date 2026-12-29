@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-27
+Last Modified: 2026-12-28
 
 Description:
     ``DeviceRuntime`` dials out (``connect``), runs the Noise IK handshake
@@ -55,6 +55,10 @@ Notes:
       not installed.
     - ``READY_TIMEOUT_SECONDS`` (the SDK's, as on the broker) bounds the
       handshake and ``ready``.
+    - ``on_state`` hears the link's changes: ``linked`` at ``ready``,
+      ``ended`` when a link that got that far closes, and ``failed`` or
+      ``refused`` with the error when one does not open. The entry point
+      writes them to the device home for ``motet device status``.
     - ``ready`` says the device interface version this runtime speaks
       (``INTERFACE_VERSION``). A broker that serves another one refuses the
       link with the cause, which the runtime logs at error
@@ -105,6 +109,11 @@ BACKOFF_MIN_SECONDS = 1.0
 BACKOFF_MAX_SECONDS = 60.0
 
 Connect = Callable[[], Awaitable[Tuple[asyncio.StreamReader, ByteWriter]]]
+# What ``on_state`` hears, with the error for the last two.
+STATE_LINKED = "linked"
+STATE_ENDED = "ended"
+STATE_FAILED = "failed"
+STATE_REFUSED = "refused"
 
 
 def _runtime_version() -> str:
@@ -122,20 +131,27 @@ class DeviceRuntime:
     """One device's runtime: a link to its broker and the calls running on it."""
 
     def __init__(self, *, config: DeviceConfig, keys: noise.KeyPair, device_id: str, broker_public: bytes,
-                 connect: Connect, disconnect: Optional[Callable[[], None]] = None) -> None:
-        """``connect`` opens a link's byte stream; ``disconnect`` closes what it holds open (the relay connection)."""
+                 connect: Connect, disconnect: Optional[Callable[[], None]] = None,
+                 on_state: Optional[Callable[[str, Optional[str]], None]] = None) -> None:
+        """``connect`` opens a link's byte stream; ``disconnect`` closes what it holds open (the relay connection);
+        ``on_state`` hears each change of the link (a state and, for a link that did not open, the error)."""
         self.config = config
         self._keys = keys
         self.device_id = device_id
         self._broker_public = broker_public
         self._connect = connect
         self._disconnect = disconnect
+        self._on_state = on_state
         self._calls: Dict[str, asyncio.Task] = {}
         self._stopping = False
         self._forever: Optional[asyncio.Task] = None
         self.peer: Optional[LinkPeer] = None
 
     # --- the link ---
+
+    def _say(self, state: str, error: Optional[str] = None) -> None:
+        if self._on_state is not None:
+            self._on_state(state, error)
 
     async def run_once(self, *, on_ready: Optional[Callable[[], None]] = None) -> bool:
         """Connect, handshake, say ready, and serve until the link closes; True when it got as far as ready."""
@@ -162,6 +178,7 @@ class DeviceRuntime:
             }, timeout=READY_TIMEOUT_SECONDS)
             logger.info("device_link_ready", device_id=self.device_id)
             ready = True
+            self._say(STATE_LINKED)
             if on_ready is not None:
                 on_ready()
             await serving
@@ -195,14 +212,17 @@ class DeviceRuntime:
                     # The broker refused this runtime (its version): only an update fixes it, so retry seldom.
                     logger.error("device_link_refused", device_id=self.device_id, error=str(exc))
                     backoff = BACKOFF_MAX_SECONDS
+                    self._say(STATE_REFUSED, str(exc))
                 else:
                     logger.warning("device_link_failed", device_id=self.device_id, error=str(exc),
                                    error_type=type(exc).__name__)
+                    self._say(STATE_FAILED, str(exc) or type(exc).__name__)
             if self._stopping:
                 break
             if ready:
                 # The link worked and ended (the broker parked): wait for the next one at once.
                 backoff = BACKOFF_MIN_SECONDS
+                self._say(STATE_ENDED)
                 continue
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, BACKOFF_MAX_SECONDS)

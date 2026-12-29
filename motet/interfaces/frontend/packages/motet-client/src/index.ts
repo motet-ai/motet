@@ -220,10 +220,13 @@ export type {
 export {
   getConversationCost,
   getConversationCostSummary,
+  getPeopleCost,
   settleStoppedTurnCost,
   turnCostFromSummaries,
 } from "./api/cost.ts";
-export type { ConversationCostResponse, ConversationCostSummary } from "./api/cost.ts";
+export type {
+  ConversationCostResponse, ConversationCostSummary, PeopleCostQuery, PeopleCostResponse, PersonCost,
+} from "./api/cost.ts";
 export {
   acceptsSignIn,
   connectInPopup,
@@ -330,5 +333,7 @@ export {
 export type {
   SupportPreview, SupportRequest, SupportScope, SupportShareBody, TurnFile, TurnPreview,
 } from "./api/support.ts";
+export { listMyDevices } from "./api/devices.ts";
+export type { MyDevice } from "./api/devices.ts";
 export { getPrivacyNotice } from "./api/privacy.ts";
 export type { NoticeTag, PrivacyNotice } from "./api/privacy.ts";

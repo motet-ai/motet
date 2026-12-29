@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-17
+Last Modified: 2026-12-24
 
 Description:
     Pydantic models for one command in a workspace seat: the
@@ -22,7 +22,7 @@ Usage:
     from motet.core.execution.models import ExecutionInputFile, ExecutionRequest
 
     request = ExecutionRequest(
-        argv=["bash", "-lc", "python job.py"],
+        argv=["bash", "--norc", "-c", "python job.py"],
         cwd="/scratch",
         input_files=[ExecutionInputFile(path="/scratch/job.py", content=b"print(1)\n")],
     )
@@ -124,6 +124,11 @@ class ExecutionResult(BaseModel):
     stdout: str = Field(default="", description="Captured stdout (possibly truncated)")
     stderr: str = Field(default="", description="Captured stderr (possibly truncated)")
     timed_out: bool = Field(default=False, description="True if killed by timeout")
+    stopped_at_call_limit: bool = Field(
+        default=False,
+        description="The kill was at the time limit of the call that sent the command, before the command's own timeout",
+    )
+    waited_s: float = Field(default=0.0, description="Seconds the command waited for its turn in the workspace")
     killed_for: Optional[Literal["memory", "disk"]] = Field(
         default=None,
         description=(

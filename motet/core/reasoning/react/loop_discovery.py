@@ -5,13 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-24
 
 Description:
     Discovery and shortlist helpers for the agentic loop (issue #147).
     Context-query enrichment, discovery filters, keyword pin tables
     for intent-critical core tools, sticky shortlist schema merge, and the
     bundle catalog's skill-id-to-bundle mapping used before tool execution.
+    ``offer_saved_result_reader`` offers ``core.artifact_read`` to a turn
+    whose history holds a tool result with a saved copy.
     Memory has no phrase pins: background extraction stores and forgets
     facts in any language, and the turn's memory prompt section
     (``motet.core.memory.prompt``) says how to reach core.conversation_search.
@@ -62,7 +64,8 @@ from typing import Any, Dict, List, Optional
 
 import structlog
 
-from ...types import Message, is_from_agent, tool_schema_name
+from ...orchestration.context.prompt_fit import CLEARED_KEY
+from ...types import RUN_STEP_KEY, TOOL_ARTIFACT_KEY, Message, is_from_agent, tool_schema_name
 from .agentic_loop_data import AgenticLoopData
 
 logger = structlog.get_logger(__name__)
@@ -436,6 +439,33 @@ def with_ask_tool(
         added = [s for s in _apply_discovery_filters(added, tool_filter_metadata, motet)
                  if tool_schema_name(s) in _ASK_PIN_TOOLS]
     return [*tool_schemas, *added]
+
+
+#: Reads a stored tool result back.
+SAVED_RESULT_READ_TOOL = "core.artifact_read"
+
+
+def offer_saved_result_reader(data: AgenticLoopData, motet: Any) -> None:
+    """Offer ``core.artifact_read`` when the history holds a shortened tool result that has a saved copy.
+
+    The history names that tool beside a result it holds only a preview or a
+    note of. A sub-agent's whole results do not add it, so its tool list, and
+    with it the provider's cached prefix, stays as it was.
+    It joins the tools a discovery agent is given and a fixed tool list (a
+    sub-agent's declared tools), but not an empty list, and not an agent
+    whose ToolFilter excludes it.
+    """
+    if not any(msg.role == "tool" and (msg.metadata or {}).get(TOOL_ARTIFACT_KEY)
+               and ((msg.metadata or {}).get(CLEARED_KEY) or not (msg.metadata or {}).get(RUN_STEP_KEY))
+               for msg in data.conversation_history or []):
+        return
+    if SAVED_RESULT_READ_TOOL in ((data.tool_filter_metadata or {}).get("exclude_tools") or []):
+        return
+    if data.tools is None:
+        data.tool_filter_metadata = ensure_tool_filter_required_tools(data.tool_filter_metadata,
+                                                                      [SAVED_RESULT_READ_TOOL])
+    elif data.tools and SAVED_RESULT_READ_TOOL not in {tool_schema_name(t) for t in data.tools}:
+        data.tools = [*data.tools, *_resolve_tool_schemas_by_name([SAVED_RESULT_READ_TOOL], motet).values()]
 
 
 def merge_sticky_tool_schemas(

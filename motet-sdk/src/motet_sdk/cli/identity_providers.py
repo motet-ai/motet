@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-28
 
 Description:
     CLI for the identity providers an organization trusts, via
@@ -28,6 +28,7 @@ Usage:
     motet identity-providers add backend --issuer https://api.acme.example \\
         --audience motet --project support --surface partner_portal --public-key-file key.jwk.json
     motet identity-providers update portal --daily-limit-usd 25
+    motet identity-providers people portal --all
     motet identity-providers disable portal
     motet identity-providers delete portal
 
@@ -37,6 +38,9 @@ Notes:
     - A public key file holds one JWK or a JWKS (``{"keys": [...]}``):
       RSA of 2048 bits or more, P-256 or Ed25519; never a private key
     - ``delete`` needs the provider disabled first
+    - ``people`` lists those who have called Motet through the provider,
+      most recently seen first: one page (``--limit``, 200 at most), or
+      every page with ``--all``
 """
 
 from __future__ import annotations
@@ -190,6 +194,39 @@ def _set_disabled(provider_id: str, disabled: bool, tenant_id: Optional[str], ap
     data = api_request("PATCH", f"{_base(api_url)}/api/v1/identity-providers/{provider_id}", headers=get_api_headers(),
                        params=_params(tenant_id), json={"disabled": disabled}, timeout=API_TIMEOUT).json()
     click.echo(f"{'Disabled' if disabled else 'Enabled'} identity provider {data.get('provider_id')}")
+
+
+@identity_providers_group.command("people")
+@click.argument("provider_id")
+@click.option("--limit", type=click.IntRange(1, 200), default=50, show_default=True, help="People a page")
+@click.option("--all", "every", is_flag=True, help="Read every page, not only the first")
+@json_option(help="Print raw JSON")
+@tenant_option
+@api_url_option()
+def provider_people(provider_id: str, limit: int, every: bool, as_json: bool, tenant_id: Optional[str],
+                    api_url: str) -> None:
+    """List the people a provider has signed in, most recently seen first."""
+    people: List[Dict[str, Any]] = []
+    data: Dict[str, Any] = {}
+    cursor: Optional[str] = None
+    while True:
+        params = {**_params(tenant_id), "limit": str(limit), **({"cursor": cursor} if cursor else {})}
+        data = api_request("GET", f"{_base(api_url)}/api/v1/identity-providers/{provider_id}/people",
+                           headers=get_api_headers(), params=params, timeout=API_TIMEOUT).json()
+        people.extend(data.get("people") or [])
+        cursor = data.get("next_cursor")
+        if not every or not cursor:
+            break
+    total = data.get("total", len(people))
+    if as_json:
+        emit_json({**data, "people": people})
+        return
+    click.echo(f"People of {provider_id} in {data.get('tenant_id')} ({len(people)} of {total})")
+    for person in people:
+        name = f" {person['display_name']}" if person.get("display_name") else ""
+        click.echo(f"  • {person.get('principal_id')}{name}  last seen {person.get('last_seen_at') or '-'}")
+    if cursor:
+        click.echo("More people follow: use --all for every page.")
 
 
 @identity_providers_group.command("disable")

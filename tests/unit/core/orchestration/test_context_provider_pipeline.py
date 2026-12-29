@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-28
 
 Description:
     Unit tests for the context preparation provider pipeline. These
@@ -77,6 +77,7 @@ def test_default_context_provider_order_exposes_rag_hook() -> None:
         "conversation_history",
         "memory_recall",
         "files",
+        "device",
         "attachment_content",
         "token_budget",
         "earlier_turns_summary",

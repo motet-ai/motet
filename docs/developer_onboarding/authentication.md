@@ -212,6 +212,17 @@ an admin:
 | Tenant admin (`tenant-admin`) | Its own tenant only | Only roles it holds |
 | Anyone else | None: 403 | None |
 
+**What a token reaches.** Every account has one scope, chosen when it is created (`--scope`), which narrows what its roles allow:
+
+| Scope | Reaches | For |
+|---|---|---|
+| `deploy` (the default) | The deploy routes and `/api/v1/identity/me` | `motet deploy` in CI |
+| `api` | Every route its roles allow, chat and the OpenAI-compatible API included | An automation that acts as a member |
+| `cost` | The cost reads (`GET` under `/api/v1/cost`) and `/api/v1/identity/me` | An app's backend reading what each of its users cost ([Each user's data](./each-users-data.md)) |
+| `erase` | `POST /api/v1/privacy/people/{id}/delete-all` and `/api/v1/identity/me` | An app's backend erasing a user who closed their account. Needs `--roles tenant-admin` |
+
+A call outside the scope answers `403` and names the scope. A scope grants nothing by itself: an `erase` account without `tenant-admin` is refused at creation (`400`).
+
 Nobody grants a reserved name (`admin`, `operator`, `motet_admin`). A tenant
 admin sees and can revoke every service account in its tenant, whoever
 created it. Omit roles for an account that acts as an ordinary member of its
@@ -232,7 +243,7 @@ token = sa_manager.create_service_account(
     project_id="default",  # the project the account works in
     roles=["ci"],
     created_by="user@example.com",
-    scope="api",        # every route its roles allow; "deploy" (the default) reaches only the deploy routes
+    scope="api",        # every route its roles allow; "deploy" (the default), "cost" and "erase" reach less
     expires_days=365,   # 90 by default, 365 at most
 )
 

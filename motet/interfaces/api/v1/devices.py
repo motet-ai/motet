@@ -5,12 +5,15 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-28
 
 Description:
     A person registers, lists and revokes their own devices: the machines
     whose files, commands and clipboard their agents can reach through the
-    device runtime (``motet device``). They keep their own command rules
+    device runtime (``motet device``). The list says for each device
+    whether a relay holds it now (``connected``) and which device tools it
+    offered the last time the broker held its link (``tools``; null before
+    that), which Chat Explorer shows. They keep their own command rules
     for each device (``/{device_id}/rules``): a command pattern
     (``git push *``) and ``allow``, ``ask`` or ``deny``. Inside the
     device's sandbox a command no rule matches runs without asking, so
@@ -55,7 +58,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Sequence
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -121,6 +124,17 @@ class DeviceInfo(BaseModel):
         default=None, description="When it last connected to a relay (ISO 8601), if it has",
         json_schema_extra={"example": "2026-10-17T20:11:00Z"},
     )
+    connected: bool = Field(
+        default=False, description="A relay holds its link now, so the person's agents can use it",
+        json_schema_extra={"example": True},
+    )
+    tools: Optional[List[str]] = Field(
+        default=None,
+        description="The device tools it offered the last time the organization's device broker held its link, "
+                    "which is what its owner shares; null when the broker has not held it yet (a device is "
+                    "connected before its first use)",
+        json_schema_extra={"example": ["core.device_clipboard_read", "core.device_clipboard_write"]},
+    )
 
 
 class OrganizationDevice(BaseModel):
@@ -174,9 +188,27 @@ def _rule_view(rule: DeviceRule) -> DeviceRuleView:
                           created_at=rule.created_at)
 
 
-def _info(record: DeviceRecord) -> DeviceInfo:
+def _info(record: DeviceRecord, *, connected: bool = False, tools: Optional[Sequence[str]] = None) -> DeviceInfo:
     return DeviceInfo(device_id=record.device_id, device_name=record.device_name, tenant_id=record.tenant_id,
-                      created_at=record.created_at, last_connected_at=record.last_connected_at)
+                      created_at=record.created_at, last_connected_at=record.last_connected_at,
+                      connected=connected, tools=None if tools is None else list(tools))
+
+
+def _person_devices(tenant_id: str, principal_id: str) -> List[DeviceInfo]:
+    """The person's devices, each with whether a relay holds it now and the tools it offered at its last link."""
+    from motet_sdk.link.device import DEVICE_TOOL_NAMES, device_tool_name
+
+    from ....core.devices.presence import described, online_devices
+
+    records = DeviceRegistry().list_devices(tenant_id, principal_id)
+    online = set(online_devices(tenant_id, principal_id))
+    offers = described(tenant_id, [r.device_id for r in records])
+    rows: List[DeviceInfo] = []
+    for record in records:
+        offer = offers.get(record.device_id)
+        tools = sorted({device_tool_name(leaf) for leaf in offer.tools} & DEVICE_TOOL_NAMES) if offer else None
+        rows.append(_info(record, connected=record.device_id in online, tools=tools))
+    return rows
 
 
 def _relay_ca_pem() -> Optional[str]:
@@ -239,9 +271,11 @@ async def register_device(body: DeviceRegistrationRequest,
     responses={200: {"description": "The signed-in person's devices"}, 401: {"description": "Not signed in"}},
 )
 async def list_devices(principal: Principal = Depends(get_authenticated_principal)) -> List[DeviceInfo]:
-    """List the signed-in person's registered devices."""
+    """List the signed-in person's registered devices, each with whether it is connected now and what it offers."""
+    import asyncio
+
     tenant_id, principal_id = _person(principal)
-    return [_info(record) for record in DeviceRegistry().list_devices(tenant_id, principal_id)]
+    return await asyncio.to_thread(_person_devices, tenant_id, principal_id)
 
 
 @router.get(

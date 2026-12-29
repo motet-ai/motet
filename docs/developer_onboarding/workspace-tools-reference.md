@@ -4,11 +4,13 @@ The reference for the tools that reach a [workspace](./workspaces.md): the two s
 
 ## `core.code_shell`
 
-`core.code_shell` runs the agent's own code. It runs `bash -lc <command>` from `/scratch` in the conversation workspace, on the built-in `code` stack: Python 3.14 with `uv` and pip, Node and npm, git, the GitHub CLI (`gh`), the Google Workspace CLI (`gws`), jq, build essentials, LibreOffice (headless), Poppler and pandoc.
+`core.code_shell` runs the agent's own code. It runs `bash -c <command>` from `/scratch` in the conversation workspace, on the built-in `code` stack: Python 3.14 with `uv` and pip, Node and npm, git, the GitHub CLI (`gh`), the Google Workspace CLI (`gws`), jq, build essentials, LibreOffice (headless), Poppler and pandoc.
+
+No shell startup file is read: neither shell, and no process tool, reads `.bashrc`, `.profile` or the other profile and logout files under `/scratch`, or `/etc/profile`. `PATH` and the other variables are the image's. A command that needs more sets it itself (`export PATH="/scratch/bin:$PATH"; ...`), and a bundle's image sets its own in `ENV`.
 
 | Parameter | Meaning |
 |---|---|
-| `command` | The shell command, run with `bash -lc` from `/scratch` |
+| `command` | The shell command, run with `bash -c` from `/scratch` |
 | `workspace` | `conversation` (the default when the call has a conversation) or `fresh` (the default when it has none): a clean workspace made for this call and discarded after it |
 | `input_artifacts` | Artifacts to copy in first: each names an `artifact_id` and a `path` under `/scratch`, or a `filename` that becomes `/scratch/<filename>` |
 | `output_paths` | Files under `/scratch` to store as the user's artifacts after the command succeeds |
@@ -18,11 +20,11 @@ The reference for the tools that reach a [workspace](./workspaces.md): the two s
 
 ## `core.skill_shell`
 
-After `core.activate_skill` loads a script-backed skill, the model is handed `core.skill_shell`. It runs `bash -lc <command>` from the skill's folder, `/scratch/skills/<name>`, in the skill workspace, so a command written in `SKILL.md` as `python3 scripts/x.py` runs as written. Before the command runs the tool places the skill's files in that folder (on every call) and the input artifacts the call asked for. After a successful command it reads the declared output paths back and stores each as an artifact.
+After `core.activate_skill` loads a script-backed skill, the model is handed `core.skill_shell`. It runs `bash -c <command>` from the skill's folder, `/scratch/skills/<name>`, in the skill workspace, so a command written in `SKILL.md` as `python3 scripts/x.py` runs as written. Before the command runs the tool places the skill's files in that folder (on every call) and the input artifacts the call asked for. After a successful command it reads the declared output paths back and stores each as an artifact.
 
 | Parameter | Meaning |
 |---|---|
-| `command` | The shell command, run with `bash -lc` from `/scratch/skills/<name>` |
+| `command` | The shell command, run with `bash -c` from `/scratch/skills/<name>` |
 | `skill_id` | A skill in the turn's skill list, such as `acme-docs.pdf`; may be left out when the turn has one skill |
 | `workspace` | `skill` (the default when the call has a conversation) or `fresh` (the default when it has none) |
 | `input_artifacts` | Artifacts to copy in first: each names an `artifact_id` and a `path` under `/scratch`, or a `filename` that becomes `/scratch/<filename>` |
@@ -109,9 +111,9 @@ A dev server, a test watcher, a skill's model server or a REPL must outlive one 
 
 | Action | Takes | Answers |
 |---|---|---|
-| `start` | `name`, `command` (run with `bash -lc`), `cwd`, `stdin`, `restart` (`on_wake` to start it again when the workspace comes back without it), and `ready_port` or `ready_text` with `ready_timeout_seconds` (default 30, at most 120) | the process, `ready` and `ready_note` (with the newest output when it was not ready) |
+| `start` | `name`, `command` (run with `bash -c`), `cwd`, `stdin`, `restart` (`on_wake` to start it again when the workspace comes back without it), and `ready_port` or `ready_text` with `ready_timeout_seconds` (default 30, at most 120) | the process, `ready` and `ready_note` (with the newest output when it was not ready) |
 | `list` | nothing | every process: `name`, `state` (`running`, `exited`, `stopped`, or `lost` when the workspace was parked under it), `command`, `pid`, `exit_code`, `started_at`, CPU and memory, `log` |
-| `read` | `name`, `offset` (omit for what came since the last read), `wait_seconds` (at most 30) | its output (stdout and stderr) and `next_offset`; the text leads with the process's state |
+| `read` | `name`, `offset` (omit for what came since the last read), `wait_seconds` (at most 30 for new output), `until_exit` (wait for the process to end; `wait_seconds` is then at most 240, and 240 when omitted) | its output (stdout and stderr) and `next_offset`; the text leads with the process's state. Once the process has ended it also carries `files_note`, which says how its files are kept |
 | `write` | `name`, `text` (at most 64 KiB), `close` | `next_offset`, where the answer starts |
 | `stop` | `name`, `grace_seconds` (SIGTERM, then SIGKILL; default 5) | the process with its exit code |
 | `status` | nothing | the workspace at a glance: `disk` (used of its size), `largest` (the largest folders and files, two levels below the workspace's root, each with its size), every process, and its previews |
@@ -121,6 +123,7 @@ A dev server, a test watcher, a skill's model server or a REPL must outlive one 
 - A process started with `stdin: true` reads what `write` sends; a REPL turn is one `write` and one `read` with a few `wait_seconds`. Its input is a pipe, not a terminal, so start Python's prompt with `python3 -i`. Input is not echoed into the output.
 - Output goes to `/scratch/.motet/processes/<name>.log`, capped at 1 MiB (the oldest half is dropped). Python programs run unbuffered, so their output arrives as they print.
 - At most 8 run at once in a workspace. A running process holds nothing awake: the workspace is parked when the conversation goes quiet, as any other ([What persists](./workspaces.md#what-persists-and-for-how-long) says what happens to the process across a park).
+- A command that ends by itself belongs in a process too when it may take more than 5 minutes, where a shell call is stopped. While several agents work in one workspace (an agent and the sub-agents it started together or in the background), so does one that may take more than 30 seconds: a workspace runs one shell command at a time, so the others' commands would wait for it, and a process holds nobody up. A timing run is the exception: it stays in the shell, where no other command runs beside it. Wait for the command with `read` and `until_exit: true`, again while its state is `running`, and check `exit_code`. A process's files are not kept or sent to the person by themselves: name them in a later shell call's `output_paths` (one under `/scratch/outputs` goes to the person). The agent is told all of this, and a sub-agent given `core.code_shell` gets `core.code_process` with it.
 - A skill that keeps a server loaded says so in its `SKILL.md`: "start `serve.py` with `core.skill_process`, then call it from `core.skill_shell`".
 
 ## Showing a server: previews

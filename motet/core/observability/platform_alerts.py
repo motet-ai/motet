@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-15
+Last Modified: 2026-12-25
 
 Description:
     The ``alerts`` service of a hosted stack: a small process on the main
@@ -15,8 +15,8 @@ Description:
     - an alarm counter rose (``motet:alarms:<name>``: data lost, a guard
       stood down, the ingest or a periodic job falling behind);
     - the platform line ``GET /health`` shows is not ``ok`` (``stale``,
-      ``down``, ``degraded`` or ``unknown``), or fewer platform members are
-      live than the stack runs;
+      ``down``, ``degraded`` or ``unknown``), or fewer platform members have
+      been live than the stack runs for ``MEMBERS_SHORT_SECONDS``;
     - the platform Valkey does not answer, which hides both of the above.
 
     It reads the platform Valkey directly with the functions ``/health`` and
@@ -42,6 +42,10 @@ Notes:
       process ever ran are not mailed.
     - A counter lower than last seen (a Valkey that lost its data) counts
       from zero.
+    - A deploy replaces the platform members one at a time, so one is away
+      for a short while on every deploy, on more than one pass. A member
+      short is mailed only once every pass for ``MEMBERS_SHORT_SECONDS`` saw
+      it; no member at all is ``platform_health``, mailed at once.
     - While Valkey does not answer, the other conditions stay as they were:
       none clears for want of being seen.
     - Without a list or a mail server it checks and logs, and sends nothing.
@@ -68,6 +72,10 @@ ALARM_COUNTS = "alarm_counts"
 VALKEY = "platform_valkey"
 HEALTH = "platform_health"
 MEMBERS = "platform_members"
+# How long fewer members than the stack runs must be live before it is mailed: longer than a deploy's one-at-a-time
+# replacement of both.
+MEMBERS_SHORT_SECONDS = 120.0
+MEMBERS_SHORT_SINCE = "members_short_since"
 
 
 def _alarm_rises(counts: Mapping[str, Mapping[str, int]],
@@ -104,6 +112,16 @@ def _platform_line(status: Mapping[str, Any], members: int) -> Dict[str, str]:
     return seen
 
 
+def _hold_brief_shortage(book: AlertBook, seen: Dict[str, str], *, now: float) -> None:
+    """Take the members condition out of ``seen`` until it has been there on every pass for ``MEMBERS_SHORT_SECONDS``."""
+    if MEMBERS not in seen:
+        book.extra.pop(MEMBERS_SHORT_SINCE, None)
+        return
+    since = float(book.extra.setdefault(MEMBERS_SHORT_SINCE, now))
+    if now - since < MEMBERS_SHORT_SECONDS:
+        logger.info("platform_members_short", text=seen.pop(MEMBERS), seconds=round(now - since))
+
+
 def check(book: AlertBook, *, members: int, client: Any = None) -> Tuple[Dict[str, str], bool]:
     """What this pass saw (condition key to description) and whether unseen conditions must stay open."""
     from motet.core.distributed.alarms import read_alarms
@@ -118,6 +136,7 @@ def check(book: AlertBook, *, members: int, client: Any = None) -> Tuple[Dict[st
     book.extra[ALARM_COUNTS] = counts
     seen = _alarm_rises(counts, last) if isinstance(last, dict) else {}
     seen.update(_platform_line(platform_status(client), members))
+    _hold_brief_shortage(book, seen, now=time.time())
     return seen, False
 
 

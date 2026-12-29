@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 
 Description:
     Cost tracking on the canonical protocol. Each priced model call is
@@ -67,6 +67,8 @@ from .usage_record import (
     conversation_rows,
     cost_stream_logical,
     daily_by_principal,
+    people_spend,
+    people_spend_totals,
     daily_totals,
     day_bounds,
     pending_conversation_rows,
@@ -340,6 +342,20 @@ class CostTrackingService:
         date_key = date_key or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         with read_connection(tenant_id) as cur:
             return {"tenant_id": tenant_id, "date": date_key, "by_principal": daily_by_principal(cur, tenant_id, date_key)}
+
+    def get_people_spend(self, tenant_id: str, start_date: str, end_date: str, *, provider: Optional[str] = None,
+                         principal_id: Optional[str] = None, after: Optional[str] = None,
+                         limit: int = 100) -> Dict[str, Any]:
+        """Spend per person from ``start_date`` to ``end_date`` (UTC days, both included), and the range's totals."""
+        start, _ = day_bounds(start_date)
+        _, end = day_bounds(end_date)
+        with read_connection(tenant_id) as cur:
+            return {
+                "people": people_spend(cur, tenant_id, start, end, provider=provider, principal_id=principal_id,
+                                       after=after, limit=limit),
+                "totals": people_spend_totals(cur, tenant_id, start, end, provider=provider,
+                                              principal_id=principal_id),
+            }
 
     def get_cost_events(self, tenant_id: str, count: int = 100,
                         before: Optional[datetime] = None) -> List[Dict[str, Any]]:

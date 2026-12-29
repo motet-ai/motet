@@ -66,3 +66,4 @@ A project is a workspace inside your organization, with its own conversations, m
 - **Everyone in your organization can work in every project.** A project has no member list of its own.
 - **There is no finer permission than admin or member.** A role you name restricts who may use an agent, not what they may do in Manage.
 - **Your staff sign in with the account they were invited to.** Manage has no page for connecting your company's own identity provider for them.
+- **The users of an application you build are not listed here.** They are on **Organization › App sign-ins**, under the sign-in that brought them ([Each user's data](./each-users-data.md)).

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-24
 
 Description:
     Verifies deterministic transcript sequence behavior and finalize storage path.
@@ -150,6 +150,7 @@ def test_first_turn_never_stores_system_messages(monkeypatch: pytest.MonkeyPatch
         pending_action: Dict[str, Any] | None = None,
         assistant_metadata: Any = None,
         joined: Any = (),
+        ran: Any = None,
     ) -> List[Message]:
         captured_roles[:] = [m.role for m in turn_messages]
         return [Message(role="assistant", content=assistant_response, agent_id=agent_id)]

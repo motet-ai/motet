@@ -5,13 +5,13 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-05
+Last Modified: 2026-12-28
 
 Description:
     Coordinates the ordered context preparation providers used by the
     prepare_context distributed command. The pipeline keeps provider ordering
     explicit so conversation history, memory recall, the Files section,
-    attachment content, token budgeting and the summary of the turns the
+    the connected-device line, attachment content, token budgeting and the summary of the turns the
     budget leaves out can evolve independently. No stage retrieves file
     passages for the model: it searches and reads with tools.
 
@@ -37,6 +37,7 @@ from typing import Any, Iterable, Optional
 
 from .attachment_content import AttachmentContentProvider
 from .conversation_history import ConversationHistoryProvider
+from .device_context import DeviceContextProvider
 from .earlier_summary import EarlierTurnsSummaryProvider
 from .files_context import FilesContextProvider
 from .memory_context import MemoryRecallProvider
@@ -48,6 +49,7 @@ DEFAULT_CONTEXT_PROVIDERS: tuple[ContextProvider, ...] = (
     ConversationHistoryProvider(),
     MemoryRecallProvider(),
     FilesContextProvider(),
+    DeviceContextProvider(),
     AttachmentContentProvider(),
     TokenBudgetProvider(),
     EarlierTurnsSummaryProvider(),

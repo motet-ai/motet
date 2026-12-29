@@ -1259,3 +1259,27 @@ body {
   display: block;
   margin-bottom: 8px;
 }
+
+/* The header's device indicator: its popover's list of the person's devices. */
+.device-status-list {
+  max-width: 340px;
+}
+
+.device-status-row {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  margin-bottom: 8px;
+}
+
+.device-status-row-text {
+  min-width: 0;
+}
+
+.device-status-connect {
+  margin-top: 4px;
+}
+
+.device-status-command {
+  margin: 6px 0 0;
+}

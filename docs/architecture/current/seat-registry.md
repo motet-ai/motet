@@ -430,7 +430,9 @@ its volume asked for.
 - **When the named host is lost** the start opens the bucket's copy, logged at
   error as `volume_newest_copy_lost`: what that host had not uploaded is not
   in it. The claim reserves a higher generation, so an upload the lost host
-  still lands ranks below what the new seat writes.
+  still lands ranks below what the new seat writes. A tenant Valkey opened
+  from that older copy is not filled up from Postgres
+  ([memory-artifacts.md](./memory-artifacts.md), Durability).
 - **An entry that cannot be read** fails the start
   (`volume_seal_unavailable`).
 
@@ -509,7 +511,9 @@ seat, which its owning worker seat dials, goes to its owner's host first
 and to other hosts, by load, only when both the owner's host and the other
 host report `links.routable`; a workspace
 whose snapshot is on a host the owner cannot reach restores on the
-owner's host with the hint. When a workspace runs on another host than
+owner's host with the hint. A workspace is placed by its own saved memory
+only (its `workspace_key`): another workspace of the tenant that sleeps with
+its memory kept neither draws it to that host nor gives it a hint. When a workspace runs on another host than
 its owner, the fleet hands the owner the `routable` address and records
 it on the seat (never the secret). An MCP server seat has no owner seat
 and no port: the workers that call it reach it on its stream link through

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-02
+Last Modified: 2026-12-26
 
 Description:
     The parts of a supervisor that keeps processes running between calls,
@@ -24,10 +24,10 @@ Description:
     - ``ManagedProcess``: one process in its own session and group, its
       output pumped into a ring, its stdin a pipe the supervisor holds (or
       ``/dev/null``). ``write`` sends input, ``close_input`` ends it,
-      ``wait_output`` waits a bounded time for output past an offset, and
-      ``stop`` sends SIGTERM to the group, then SIGKILL after a grace. When
-      the process exits on its own, the rest of its group is killed, as a
-      call's is.
+      ``wait_output`` waits a bounded time for output past an offset,
+      ``wait_ended`` for the process to end, and ``stop`` sends SIGTERM to
+      the group, then SIGKILL after a grace. When the process exits on its
+      own, the rest of its group is killed, as a call's is.
     - ``open_local``: a connection to a port on localhost, IPv4 or IPv6
       loopback, whichever the server listens on (Node 17+ binds
       ``localhost`` to ``::1`` alone where the host lists it first).
@@ -55,9 +55,10 @@ Notes:
     - Input is not echoed into the ring: the ring holds what the process
       wrote. The pipe is not a terminal, so a program that asks for one
       behaves as it does in a script (``python -i`` for a prompt).
-    - ``INPUT_MAX_BYTES`` (one write) and ``READ_WAIT_MAX_S`` (one read's
-      wait) are the bounds a supervisor's request holds; ``write`` refuses
-      a process that has not taken its input within ``INPUT_DRAIN_S``.
+    - ``INPUT_MAX_BYTES`` (one write), ``READ_WAIT_MAX_S`` (one read's
+      wait for output) and ``END_WAIT_MAX_S`` (its wait for the end) are
+      the bounds a supervisor's request holds; ``write`` refuses a process
+      that has not taken its input within ``INPUT_DRAIN_S``.
     - ``leader_is_wrapper``: the process's own pid is a sandbox wrapper
       (bubblewrap) that passes no signal on, so ``stop`` sends SIGTERM to
       the rest of its group and the wrapper ends with its command.
@@ -79,6 +80,8 @@ RING_BYTES = 1 << 20
 INPUT_MAX_BYTES = 64 << 10
 INPUT_DRAIN_S = 5.0
 READ_WAIT_MAX_S = 30.0
+# The longest a read waits for the process to end: under a tool call's five minutes.
+END_WAIT_MAX_S = 240.0
 # How often a readiness wait looks, and how long one connect to the port may take.
 READY_POLL_S = 0.05
 READY_CONNECT_S = 0.5
@@ -352,6 +355,12 @@ class ManagedProcess:
                 return
             await self.ring.wait(left)
 
+    async def wait_ended(self, timeout: float) -> None:
+        """Until the process ends or ``timeout`` seconds pass (at most ``END_WAIT_MAX_S``); its last output is
+        in the ring when it ended."""
+        if await self._ended_within(min(timeout, END_WAIT_MAX_S)):
+            await self.settle()
+
     async def stop(self, grace: float) -> Optional[int]:
         """SIGTERM to the group, SIGKILL after ``grace`` seconds; the exit code."""
         if self.running:
@@ -440,6 +449,6 @@ async def _accepts(port: int) -> bool:
 
 
 __all__ = [
-    "INPUT_MAX_BYTES", "LOOPBACKS", "ManagedProcess", "OutputRing", "READ_WAIT_MAX_S", "RING_BYTES", "group_members",
+    "END_WAIT_MAX_S", "INPUT_MAX_BYTES", "LOOPBACKS", "ManagedProcess", "OutputRing", "READ_WAIT_MAX_S", "RING_BYTES", "group_members",
     "group_usage", "open_local", "wait_ready",
 ]

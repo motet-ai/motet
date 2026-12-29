@@ -85,8 +85,11 @@ platform.
 Process control lists and stops only processes that run from a shared folder;
 stopping one from a command the device ran stops that command's whole group.
 The
-runtime reads `config.json` when it starts: restart it
-(`motet device stop && motet device start`) to apply a change.
+runtime reads `config.json` when it starts; `motet device configure`
+restarts a running one so a change applies at once.
+It writes its pid (`runtime.pid`) and each change of its link (`link.json`:
+connecting, connected, linked, failed or refused with the error) to the
+device home, which is what `motet device status` shows.
 Stopping it closes its relay connection at once.
 
 The runtime reports its version to the broker: the installed package's, or

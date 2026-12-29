@@ -4,8 +4,7 @@
 
 Thanks for wanting to help. We are always looking for **feedback** and for
 folks who want to **pilot** Motet. Email `hello@motet.dev` — same address as
-[commercial licensing](COMMERCIAL_LICENSE.md) and
-[evaluation terms](EVALUATION_TERMS.md).
+[commercial licensing](COMMERCIAL_LICENSE.md).
 
 If you want to collaborate on Motet itself — bugs, docs, design, or a future
 patch — write that address too. We invite people case by case.

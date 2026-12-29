@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-23
+Last Modified: 2026-12-26
 
 Description:
     The process tools are one implementation by place: ``core.code_process``
@@ -16,7 +16,7 @@ Description:
     ``core.skill_shell`` does. Covered: both register with described
     schemas and the description standard, are in the skill's workspace
     tools and the exec pins, and the loop prompt names them; each action
-    becomes the seat's ``process`` request (``bash -lc`` for a start, its
+    becomes the seat's ``process`` request (``bash --norc -c`` for a start, its
     readiness, a read's offset and wait, a write's text and close, a stop's
     grace); a call missing a field, with no conversation, or with both
     readiness checks is refused with the cause; the seat's refusal is the
@@ -47,7 +47,7 @@ from motet.core.tools.builtin import skill_shell, workspace_files, workspace_pro
 from motet.core.tools.registry import ToolRegistry
 from motet_sdk.tool_description import description_problems, undescribed_parameters
 
-RUNNING = {"name": "web", "argv": ["bash", "-lc", "npm run dev"], "cwd": "/scratch/app", "stdin": False,
+RUNNING = {"name": "web", "argv": ["bash", "--norc", "-c", "npm run dev"], "cwd": "/scratch/app", "stdin": False,
            "state": "running", "pid": 41, "started_at": 1_790_000_000.0, "ended_at": None, "exit_code": None,
            "cpu_seconds": 0.4, "rss_bytes": 1 << 20, "output_bytes": 120, "input_open": False,
            "log": ".motet/processes/web.log"}
@@ -103,11 +103,48 @@ def test_two_tools_register_with_described_schemas_and_reach_the_turn() -> None:
     assert "`core.code_process`" in prompt and "`core.skill_process`" in prompt
 
 
+def test_agents_are_told_to_run_a_long_command_as_a_process_that_others_need_not_wait_for() -> None:
+    """A workspace runs one shell command at a time. A process's files are not sent by themselves, and a timing
+    run beside other commands measures them too."""
+    from motet.core.tools.builtin import code_shell, skill_shell
+
+    registry = ToolRegistry()
+    for module in (code_shell, skill_shell, workspace_processes):
+        module.register(registry)
+    for shell, process in (("core.code_shell", "core.code_process"), ("core.skill_shell", "core.skill_process")):
+        told = [registry.get(name).description for name in (shell, process)]
+        assert all("30 seconds" in text and "5 minutes" in " ".join(text.split()) for text in told), shell
+        assert process in told[0] and shell in told[1]
+        assert "until_exit" in told[1] and "output_paths" in told[1] and "timing run" in told[1]
+        assert all("you are a sub-agent" not in text for text in told)  # one its parent waits for holds nobody up
+    assert "timing run" in registry.get("core.code_shell").description
+
+
+def test_a_read_waits_for_the_end_of_a_command_longer_than_for_new_output(seat) -> None:
+    seat.state["answer"] = {"type": "result", "process": {**RUNNING, "state": "exited", "pid": None, "exit_code": 0},
+                            "output": {"text": "ok\n", "offset": 0, "next_offset": 3, "skipped": 0}}
+    out = _code({"action": "read", "name": "web", "until_exit": True})
+    assert seat.calls[-1]["header"] == {"action": "read", "name": "web", "offset": None, "wait_seconds": 240.0,
+                                        "until_exit": True}
+    assert out["result"]["text"].splitlines()[0] == "[web: exited, exit code 0]"
+    # An ended process's read says how its files reach the person; a running one's does not.
+    note = out["result"]["files_note"]
+    assert "core__code_shell with output_paths" in note and out["result"]["text"].splitlines()[-1] == f"[{note}]"
+    seat.state["answer"] = {"type": "result", "process": RUNNING, "output": {"text": "", "offset": 3, "next_offset": 3}}
+    running = _code({"action": "read", "name": "web"})["result"]
+    assert "files_note" not in running and "output_paths" not in running["text"]
+    _code({"action": "read", "name": "web", "until_exit": True, "wait_seconds": 90})
+    assert seat.calls[-1]["header"]["wait_seconds"] == 90
+    _code({"action": "read", "name": "web"})
+    assert seat.calls[-1]["header"] == {"action": "read", "name": "web", "offset": None, "wait_seconds": 0.0}
+    assert "less than or equal to 240" in _code({"action": "read", "name": "web", "until_exit": True, "wait_seconds": 241})["error"]
+
+
 def test_a_start_runs_bash_in_the_conversation_workspace_with_its_readiness(seat) -> None:
     out = _code({"action": "start", "name": "web", "command": "npm run dev", "cwd": "app", "ready_port": 5173})
     assert out["status"] == "success", out
     call = seat.calls[0]
-    assert call["header"] == {"action": "start", "name": "web", "argv": ["bash", "-lc", "npm run dev"], "stdin": False,
+    assert call["header"] == {"action": "start", "name": "web", "argv": ["bash", "--norc", "-c", "npm run dev"], "stdin": False,
                               "cwd": "/scratch/app", "ready_port": 5173}
     assert call["files"] == ()
     ws = call["workspace"]
@@ -123,7 +160,7 @@ def test_a_start_runs_bash_in_the_conversation_workspace_with_its_readiness(seat
         "stdin": False, "input_open": False, "log": "/scratch/.motet/processes/web.log"}
     _code({"action": "start", "name": "py", "command": "python3 -i", "stdin": True, "ready_text": ">>>",
            "ready_timeout_seconds": 10, "restart": "on_wake"})
-    assert seat.calls[-1]["header"] == {"action": "start", "name": "py", "argv": ["bash", "-lc", "python3 -i"],
+    assert seat.calls[-1]["header"] == {"action": "start", "name": "py", "argv": ["bash", "--norc", "-c", "python3 -i"],
                                         "stdin": True, "cwd": "/scratch", "ready_text": ">>>", "ready_timeout": 10,
                                         "restart": "on_wake"}
 
@@ -139,7 +176,8 @@ def test_read_write_stop_and_list_become_the_seats_requests(seat) -> None:
                             "output": {"text": "", "offset": 900, "next_offset": 900, "skipped": 400}}
     text = _code({"action": "read", "name": "web", "offset": 500})["result"]["text"]
     assert text.splitlines() == ["[web: exited, exit code 1]", "[400 bytes before this were skipped]",
-                                 "[no new output]", "[core.code_process: next_offset=900]"]
+                                 "[no new output]", "[core.code_process: next_offset=900]",
+                                 f"[{workspace_processes.files_note(workspace_processes.CODE)}]"]
     seat.state["answer"] = {"type": "result", "process": RUNNING, "offset": 77, "bytes_written": 13}
     wrote = _code({"action": "write", "name": "py", "text": "print(6 * 7)\n"})
     assert seat.calls[-1]["header"] == {"action": "write", "name": "py", "text": "print(6 * 7)\n", "close": False}

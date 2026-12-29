@@ -25,7 +25,13 @@ A turn shows a device tool only when the person has a connected device that
 offers it (`presence.py`): the relay records which of a person's devices are
 connected, refreshed every ping round, and the broker records what each device
 offered at its last `describe`. The turn's tool list, `core.tools_search` and
-`core.tool_call` all read that record.
+`core.tool_call` all read that record. So does `core.prepare_context`: a person
+with a connected device gets one system message that names the device tools it
+offers (`motet/core/orchestration/context/device_context.py`), because a turn's
+tool list is small and the model would otherwise not look for them. A search
+that would have found device tools the person cannot use returns the first as
+its name and a note (`presence.note_unoffered`) that says how to connect a
+device, or that the connected one does not share what the tool needs.
 
 A `core.device_shell` command is held to rules (`shell_policy.py`): the
 organization's command patterns (its tool policy), the person's own rules for

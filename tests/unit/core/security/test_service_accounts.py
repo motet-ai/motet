@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     Creation, verification, revocation and listing of service account
@@ -101,6 +101,33 @@ def test_create_stores_the_reference_and_never_the_token(sa, redis, memory_servi
     assert redis.get(f"motet:auth:service_account:{ref}") == "acme-corp"
     assert 0 < redis.ttl(f"motet:auth:service_account_row:{ref}") <= 3600  # the backstop
     assert token not in _everything_stored(redis, memory_service_account_record)
+
+
+class _NoWrites(MemoryRedis):
+    """A Valkey that refuses every write, as one with a full disk does."""
+
+    def pipeline(self, *args, **kwargs):
+        raise ConnectionError("MISCONF: no write is taken")
+
+
+def test_a_create_valkey_refuses_leaves_no_live_row(memory_service_account_record, monkeypatch) -> None:
+    from motet.core.records import cache as records_cache
+
+    monkeypatch.setattr(records_cache, "worker_sleep", lambda _seconds: None)
+    sa = ServiceAccountManager(_NoWrites())
+    with pytest.raises(RuntimeError, match="nothing was kept"):
+        _create(sa)
+    rows = list(memory_service_account_record.rows.values())
+    assert len(rows) == 1 and rows[0].revoked_at is not None and not rows[0].live()
+    assert memory_service_account_record.list_active("acme-corp", None) == []
+
+
+def test_discard_created_revokes_the_row_and_the_token_stops_working(sa, memory_service_account_record) -> None:
+    token = _create(sa)
+    assert sa.verify_service_account(token) is not None
+    assert sa.discard_created(token) is True
+    assert sa.verify_service_account(token) is None
+    assert not memory_service_account_record.rows[token_ref(token)].live()
 
 
 def test_create_validation(sa) -> None:
@@ -255,4 +282,25 @@ def test_a_stored_account_without_a_scope_is_refused(sa, redis, memory_service_a
 ])
 def test_scope_allows(scope, path, allowed) -> None:
     assert scope_allows(scope, path) is allowed
+
+
+@pytest.mark.parametrize("scope, method, path, allowed", [
+    ("cost", "GET", "/api/v1/cost/people", True), ("cost", "GET", "/api/v1/cost/summary/by_principal", True),
+    ("cost", "GET", "/api/v1/cost/conversation/c1", True), ("cost", "GET", "/api/v1/identity/me", True),
+    ("cost", "PUT", "/api/v1/cost/budget", False), ("cost", "GET", "/api/v1/costly", False),
+    ("cost", "GET", "/api/v1/cost", False), ("cost", "GET", "/api/v1/people", False),
+    ("cost", "POST", "/api/v1/chat", False), ("cost", "POST", "/api/v1/privacy/people/ada/delete-all", False),
+    ("cost", "GET", "/api/v1/deploy/packages", False),
+    ("erase", "POST", "/api/v1/privacy/people/idp:portal:u1/delete-all", True),
+    ("erase", "POST", "/api/v1/privacy/people/ada/delete-all/", True), ("erase", "GET", "/api/v1/identity/me", True),
+    ("erase", "GET", "/api/v1/privacy/people/ada/delete-all", False),
+    ("erase", "POST", "/api/v1/privacy/people/ada/extra/delete-all", False),
+    ("erase", "POST", "/api/v1/privacy/people//delete-all", False),
+    ("erase", "GET", "/api/v1/privacy/retention", False), ("erase", "POST", "/api/v1/identity/me", False),
+    ("erase", "GET", "/api/v1/cost/people", False), ("erase", "POST", "/api/v1/service-accounts", False),
+    ("erase", "DELETE", "/api/v1/tenants/acme", False),
+    ("deploy", "POST", "/api/v1/deploy/upload", True), ("api", "DELETE", "/api/v1/anything", True),
+])
+def test_a_narrow_scope_reaches_its_routes_by_method_and_nothing_else(scope, method, path, allowed) -> None:
+    assert scope_allows(scope, path, method) is allowed
 

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-26
 
 Description:
     The turn's side of the conversation's marker and inbox
@@ -70,7 +70,7 @@ import structlog
 from motet.core.conversations.inbox import (
     MARKER_TTL_SECONDS, SENDER_PARENT, SENDER_PERSON, SENDER_RUNTIME, WORK_WAITING, ConversationInbox, Next, Read,
 )
-from motet.core.types import INBOX_METADATA_KEY, Message, TextPart
+from motet.core.types import INBOX_METADATA_KEY, Message, TextPart, inbox_key
 
 logger = structlog.get_logger(__name__)
 
@@ -146,11 +146,6 @@ def with_attachment_content(motet: Any, message: Message) -> Message:
     return message
 
 
-def _message_key(message: Message) -> Any:
-    about = (message.metadata or {}).get(INBOX_METADATA_KEY) or {}
-    return about.get("message_id") or (about.get("at"), message.role, message.content)
-
-
 class TurnInbox:
     """What a turn holds in its conversation; one that holds nothing reads nothing and releases nothing."""
 
@@ -160,6 +155,8 @@ class TurnInbox:
         self._reads = dict(reads or {})
         self._number = 0
         self.held = held
+        #: The loop's history when it ended, which a sub-agent's turn stores its own part of.
+        self.history: List[Any] = []
         #: The record of what the loop starts in the background; a resumed turn goes on with the one it had.
         self.work_id = loop_id
         #: Results of that work the loop has read and not yet taken in (``pop_results``).
@@ -287,8 +284,8 @@ class TurnInbox:
 
     def with_taken(self, history: List[Message]) -> List[Message]:
         """``history`` with what the loop read and answered while it ran, for the turn's row."""
-        have = {_message_key(m) for m in history}
-        return [*history, *(m for m in [*self.unanswered, *self.taken] if _message_key(m) not in have)]
+        have = {inbox_key(m) for m in history}
+        return [*history, *(m for m in [*self.unanswered, *self.taken] if inbox_key(m) not in have)]
 
     def drain(self) -> List[Message]:
         """What the loop never read, for the row of a turn that was stopped.

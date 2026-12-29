@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-10
+Last Modified: 2026-12-28
 
 Description:
     The record of spend: ``audit.model_usage``, one row per model call,
@@ -13,8 +13,8 @@ Description:
     (``billed_usd``); a call with no price has a null cost (unknown, not
     free). Written by the platform worker's ingest from each tenant's cost
     stream (``{tenant}:cost:model_usage:{tenant}``) and read for the cost
-    API's summaries, events and conversation totals and for rebuilding a
-    tenant's budget counters. Rows are keyed by the call's time, tenant and
+    API's summaries, per-person spend over a range of days, events and
+    conversation totals and for rebuilding a tenant's budget counters. Rows are keyed by the call's time, tenant and
     stream entry id, so an entry read twice is written once. The usage
     summary adds the period's seat time (``seat_usage_record``).
 
@@ -249,6 +249,56 @@ def daily_by_principal(cur: Any, tenant_id: str, date_key: str) -> Dict[str, flo
     return {str(principal): float(cost) for principal, cost in cur.fetchall()}
 
 
+_PERSON = "coalesce(principal_id, 'anonymous')"
+
+
+def _people_filter(tenant_id: str, start: datetime, end: datetime, provider: Optional[str],
+                   principal_id: Optional[str]) -> Tuple[str, List[Any]]:
+    """The WHERE clause and its values for a tenant's calls in [start, end), narrowed to a provider or a person."""
+    clause, params = "tenant_id = %s AND created_at >= %s AND created_at < %s", [tenant_id, start, end]
+    if principal_id:
+        clause += f" AND {_PERSON} = %s"
+        params.append(principal_id)
+    if provider:
+        # A provider's people are idp:{provider}:{subject}; a provider id holds no LIKE wildcard.
+        clause += " AND principal_id LIKE %s"
+        params.append(f"idp:{provider}:%")
+    return clause, params
+
+
+def people_spend(cur: Any, tenant_id: str, start: datetime, end: datetime, *, provider: Optional[str] = None,
+                 principal_id: Optional[str] = None, after: Optional[str] = None,
+                 limit: int = 100) -> List[Dict[str, Any]]:
+    """Spend, calls and tokens per person for calls in [start, end), by person id, after ``after`` when given.
+
+    ``anonymous`` stands for calls without a person. ``cost_usd`` sums the priced calls;
+    ``unpriced_requests`` counts the rest.
+    """
+    clause, params = _people_filter(tenant_id, start, end, provider, principal_id)
+    if after is not None:
+        clause += f" AND {_PERSON} > %s"
+        params.append(after)
+    cur.execute(
+        f"SELECT {_PERSON}, coalesce(sum(cost_usd), 0), count(*), count(*) FILTER (WHERE cost_usd IS NULL), "
+        f"coalesce(sum(total_tokens), 0) FROM {TABLE} WHERE {clause} GROUP BY 1 ORDER BY 1 LIMIT %s",
+        params + [max(1, int(limit))],
+    )
+    return [{"principal_id": str(person), "cost_usd": float(cost), "requests": int(requests),
+             "unpriced_requests": int(unpriced), "total_tokens": int(tokens)}
+            for person, cost, requests, unpriced, tokens in cur.fetchall()]
+
+
+def people_spend_totals(cur: Any, tenant_id: str, start: datetime, end: datetime, *, provider: Optional[str] = None,
+                        principal_id: Optional[str] = None) -> Dict[str, Any]:
+    """The same calls summed over everyone: people, cost, calls and tokens."""
+    clause, params = _people_filter(tenant_id, start, end, provider, principal_id)
+    cur.execute(
+        f"SELECT count(DISTINCT {_PERSON}), coalesce(sum(cost_usd), 0), count(*), coalesce(sum(total_tokens), 0) "
+        f"FROM {TABLE} WHERE {clause}", params)
+    people, cost, requests, tokens = cur.fetchone()
+    return {"people": int(people), "cost_usd": float(cost), "requests": int(requests), "total_tokens": int(tokens)}
+
+
 EVENT_COLUMNS = ("event_id", "created_at") + _TEXT + _INTS + _MONEY + ("key_source", "tools_enabled")
 
 
@@ -337,5 +387,6 @@ def pending_conversation_rows(redis: Any, tenant_id: str, conversation_id: str, 
 __all__ = [
     "COLUMNS", "COST_STREAM_FAMILY", "KEY_SOURCES", "PARENT", "TABLE", "budget_sums", "conversation_rows", "cost_stream_logical",
     "cost_read_url", "daily_by_principal", "platform_key_spend", "daily_totals", "day_bounds", "pending_conversation_rows",
+    "people_spend", "people_spend_totals",
     "read_connection", "recent_events", "row_from_cost_event", "usage_summary", "write_usage_rows",
 ]

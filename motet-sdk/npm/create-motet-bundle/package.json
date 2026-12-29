@@ -1,6 +1,6 @@
 {
   "name": "create-motet-bundle",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Scaffold a Motet bundle in TypeScript: npm create motet-bundle my-bundle",
   "license": "Apache-2.0",
   "author": "Motet Contributors",

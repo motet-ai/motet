@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-24
 
 Description:
     A conversation workspace whose person lets its code use an entry runs
@@ -119,6 +119,7 @@ from motet.core.seat.workspace_server import (
     ca_env,
     egress_report,
     hold_of,
+    intercepts_key,
     intercept_parts,
     placeholder_env,
     proxy_env,
@@ -155,6 +156,7 @@ class NamespaceEgress(CallNetworks):
         # What the held credentials of a person add to a call: its environment and the CA bundle bound into it.
         self._intercept_env: Dict[str, str] = {}
         self._intercept_binds: Tuple[Tuple[str, str], ...] = ()
+        self._held_set = ""  # the credentials held (``intercepts_key``)
         self._refused: Deque[Tuple[int, Dict[str, Any]]] = deque(maxlen=REFUSALS_KEPT)
         self._rejected: Deque[Tuple[int, str]] = deque(maxlen=REFUSALS_KEPT)
         self._seq = 0
@@ -218,7 +220,7 @@ class NamespaceEgress(CallNetworks):
         """Forget the person's credentials: their values, their leaves' contexts, what calls were told, and the
         hold they were."""
         self.proxy.intercepts, self._intercept_env, self._intercept_binds = Intercepts(), {}, ()
-        self.held_id = ""
+        self.held_id = self._held_set = ""
 
     def hold(self, upstreams: Optional[List[Dict[str, Any]]], intercepts: Optional[Dict[str, Any]] = None) -> bool:
         """The request's credentialed upstreams and a person's credentials, values and all, for the proxy (None:
@@ -240,19 +242,33 @@ class NamespaceEgress(CallNetworks):
 
     def _hold_intercepts(self, intercepts: Dict[str, Any]) -> None:
         """A person's credentials for the proxy to add, the leaves it serves their hosts with, and the CA bundle
-        the calls trust. Nothing is kept of a request that does not parse: the proxy then holds none."""
-        self._drop_intercepts()
-        authority, rows = intercept_parts(intercepts)
+        the calls trust.
+
+        The new set is built before it takes the place of the one held, so a
+        command that runs meanwhile is never left without it, and the set
+        already held is left as it is. Nothing is kept of a request that does
+        not parse: the proxy then holds none."""
+        try:
+            authority, rows = intercept_parts(intercepts)
+        except NetworkRefused:
+            self._drop_intercepts()
+            raise
         if not rows:
+            self._drop_intercepts()
+            return
+        held_set = intercepts_key(authority, rows)
+        if held_set == self._held_set:
             return
         try:
             held = parse_intercepts(rows, key_dir=os.path.join(self.run_dir, KEY_DIR))
             bundle = write_ca_bundle(authority, os.path.join(self.run_dir, CA_FILE), root=self.image_root)
         except (ValueError, OSError) as exc:
+            self._drop_intercepts()
             raise NetworkRefused(f"cannot hold this request's credentials: {exc}") from exc
         self.proxy.intercepts = held
         self._intercept_env = {**ca_env(CA_PATH), **placeholder_env(rows)}
         self._intercept_binds = ((bundle, CA_PATH),)
+        self._held_set = held_set
         if self._open_running:
             # A wake with no command: the processes that came back are pointed at the proxy already.
             self._start_open_proxy()

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-08
+Last Modified: 2026-12-26
 
 Description:
     The guest side of a ``valkey`` seat: its config (AOF on the volume,
@@ -13,7 +13,8 @@ Description:
     password), its own commands to the local Valkey (AUTH first, errors
     raised), a wake that keeps, rotates or refuses a password, and a
     quiesce that closes every client, syncs and names the process so the
-    host keeps the memory file, and a cold start that serves once its
+    host keeps the memory file, a second quiesce for a guest whose
+    hibernate failed, and a cold start that serves once its
     search indexes have backfilled (or, past its wait, anyway and marked).
 
 Dependencies:
@@ -38,7 +39,9 @@ from typing import Any, List
 
 import pytest
 
+from motet.core.seat import entry
 from motet.core.seat import valkey as seat_valkey
+from motet.core.seat.roles import VALKEY
 from motet.core.valkey_gateway.resp import ProtocolError, command_parser
 
 
@@ -119,8 +122,45 @@ def test_quiesce_closes_every_client_syncs_and_names_the_process(monkeypatch: py
         ("CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes"), ("CLIENT", "KILL", "TYPE", "pubsub", "SKIPME", "yes"),
     ]
     assert synced == [True]
-    # No Valkey running: nothing for the host to keep in memory.
+    # No Valkey running: nothing for the host to keep in memory, and what an exited server wrote is still synced.
     assert seat_valkey.TenantValkey().quiesce() == "processes=0"
+    assert synced == [True, True]
+
+
+def test_a_valkey_left_serving_by_a_failed_hibernate_quiesces_again_at_the_next_request(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host quiesced it, could not write its memory file and gave it back to its gateway: it takes writes again,
+    so the next request closes its clients and syncs as the first did, before its marker."""
+    events: List[str] = []
+
+    class _Done(Exception):
+        pass
+
+    def _await_wake(label: str, *, answered: Any, quiesce_again: Any = None) -> dict:
+        assert answered == {"unix_time": 1.0}
+        events.append("waiting")
+        quiesce_again()
+        raise _Done()
+
+    monkeypatch.setattr(entry, "_poll_json", lambda url, *, label: {"valkey_password": "pw", "seat_id": "s"})
+    monkeypatch.setattr(entry, "_await_wake", _await_wake)
+    monkeypatch.setattr(entry, "_arm_hibernate",
+                        lambda event, loop, *, sync_first: loop.call_soon(event.set) and {"unix_time": 1.0})
+    monkeypatch.setattr(entry, "_quiesce_summary", lambda: "")
+    monkeypatch.setattr(entry, "_apply_wall_clock", lambda payload, *, source: None)
+    monkeypatch.setattr(entry, "_apply_lifecycle_stamps", lambda payload: None)
+    monkeypatch.setattr(entry, "drop_page_cache_for_snapshot", lambda: None)
+    monkeypatch.setattr(seat_valkey, "mount_volume", lambda path, *, from_golden: "mounted")
+    monkeypatch.setattr(seat_valkey, "_log", lambda line: None)
+    monkeypatch.setattr(seat_valkey, "_mark", lambda line, **_: events.append(line.split()[0]))
+    monkeypatch.setattr(seat_valkey.TenantValkey, "ensure", lambda self, password: "kept")
+    monkeypatch.setattr(seat_valkey.TenantValkey, "quiesce", lambda self: events.append("quiesce") or "processes=1")
+
+    with pytest.raises(_Done):
+        seat_valkey._run_valkey({"seat_id": "s"})
+
+    quiesced = VALKEY.quiesce_marker.split()[0]
+    assert events[2:] == ["quiesce", quiesced, "waiting", "quiesce", quiesced]
 
 
 def test_a_cold_start_serves_once_its_search_indexes_have_backfilled(monkeypatch: pytest.MonkeyPatch) -> None:

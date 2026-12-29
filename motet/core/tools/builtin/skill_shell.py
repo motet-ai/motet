@@ -5,11 +5,11 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-26
 
 Description:
     The model-facing shell for activated Agent Skills. The tool runs
-    ``bash -lc <command>`` from the skill's folder ``/scratch/skills/<name>``
+    ``bash -c <command>`` from the skill's folder ``/scratch/skills/<name>``
     in a workspace on the skill's bundle stack, with the skill's files
     placed there first. ``workspace: skill`` is the skill's own workspace
     for this conversation (one per conversation and skill, ``/scratch``
@@ -93,6 +93,7 @@ from .shell_common import (
     ArtifactInput,
     parse_shell_call,
     run_argv,
+    shell_argv,
     shell_observation,
     skill_files_with_links,
 )
@@ -101,7 +102,10 @@ from .shell_common import (
 class Params(BaseModel):
     command: str = Field(
         ...,
-        description="Shell command from the skill's instructions, run with bash -lc from the skill's folder.",
+        description=(
+            "Shell command from the skill's instructions, run with bash -c from the skill's folder. "
+            "No shell startup file is read: set the variables a command needs in the command."
+        ),
     )
     skill_id: Optional[str] = Field(
         default=None,
@@ -243,7 +247,7 @@ def run(params: Dict[str, Any]) -> Dict[str, Any]:
         return err(str(exc))
 
     out = run_argv(
-        motet, workspace, ["bash", "-lc", command], call, tool_name=_TOOL_NAME, cwd=skill_workspace_folder(rec.name),
+        motet, workspace, shell_argv(command), call, tool_name=_TOOL_NAME, cwd=skill_workspace_folder(rec.name),
         files=skill_files_with_links(rec.files_ready().parent, rec.name), artifact_metadata={"skill_id": rec.skill_id, "bundle_id": rec.bundle_id},
     )
     if isinstance(out.get("result"), dict):  # ahead of the shell's fields: its result is clipped from the head
@@ -255,7 +259,7 @@ def register(registry: ToolRegistry) -> None:
     registry.register(
         name=_TOOL_NAME,
         description=(
-            "Run a command from an activated skill's instructions in that skill's workspace: bash -lc from the "
+            "Run a command from an activated skill's instructions in that skill's workspace: bash -c from the "
             "skill's folder, /scratch/skills/<name>, with the skill's files in place. Use it after core.activate_skill "
             "loads the skill, and pass that skill's skill_id. Do not use it for your own code: use core.code_shell "
             "instead. /scratch stays for the "
@@ -265,7 +269,11 @@ def register(registry: ToolRegistry) -> None:
             "output_paths keeps other files without sending them. To read, write or edit one file there, or to look "
             "at an image the command made, use core.skill_file_read, core.skill_file_write or core.skill_file_edit "
             "instead. A process this call leaves running ends with the call: start a server the skill keeps running "
-            "with core.skill_process instead. Returns process_status, returncode, stdout/stderr, any output artifacts, and unkept_files: "
+            "with core.skill_process instead, and a command that may take over 5 minutes, since a call is stopped then. "
+            "Only while other agents use this skill too (your task says so, or a sub-agent you started has not "
+            "finished), start any command that may take over 30 seconds with core.skill_process: the workspace runs "
+            "one shell command at a time, so theirs would wait for yours. "
+            "Returns process_status, returncode, stdout/stderr, any output artifacts, and unkept_files: "
             "files the command wrote elsewhere, which the user cannot open. Check process_status and returncode "
             "after each call."
         ),

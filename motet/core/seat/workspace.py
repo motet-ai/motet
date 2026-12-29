@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-26
 
 Description:
     The guest side of a workspace seat. The seat carries two extra drives:
@@ -30,6 +30,10 @@ Description:
     use when ``/run`` is not one) and bound read-only into that call's
     view under ``DELIVERED_BIND_ROOT``; it is removed when the call ends
     and at quiesce.
+
+    The server's records (``/scratch/.motet/processes``) are bound read-only
+    into every call and managed process, under a parent that is a mount point
+    too: the server, outside the sandbox, acts on what is in them.
 
     ``read``: files under ``/scratch`` by path, as frames.
 
@@ -363,7 +367,11 @@ def bwrap_argv(cmd: List[str], *, cwd: str, netns: str = "", binds: Sequence[Tup
         argv += ["--clearenv"]
         for name in sorted(env):
             argv += ["--setenv", name, env[name]]
-    argv += ["--bind", SCRATCH_ROOT, SCRATCH_ROOT, "--unshare-pid"]
+    # The server's records are read-only to a call (the server runs outside this sandbox and acts on them), and
+    # their parent is a mount point too, so no call can rename it aside and put its own in the place.
+    records = os.path.join(SCRATCH_ROOT, _server.PROCESS_DIR)
+    own = os.path.dirname(records)
+    argv += ["--bind", SCRATCH_ROOT, SCRATCH_ROOT, "--bind", own, own, "--ro-bind", records, records, "--unshare-pid"]
     argv += cap_drop_argv()
     argv += ["--die-with-parent", "--chdir", cwd, "--"]
     return argv + list(cmd)
@@ -461,8 +469,8 @@ class _WorkspaceSeat(_server.WorkspaceLinkServer):
             await asyncio.sleep(RESUME_CLEAR_POLL_S)
         self.log(f"WORKSPACE_THAW_WAITING reason=resume_not_cleared waited_s={RESUME_CLEAR_WAIT_S:.0f}")
 
-    async def before_snapshot(self) -> None:
-        """Freeze every process below this server (the marker's count follows it).
+    async def before_snapshot(self) -> List[int]:
+        """Freeze every process below this server (the marker's count follows it); the pids it had to kill.
 
         The wake payload (``resume.json``, this life's link secret and
         marker key with it) is served on the slot's identity server from
@@ -480,6 +488,7 @@ class _WorkspaceSeat(_server.WorkspaceLinkServer):
         self.log(f"WORKSPACE_FROZEN processes={len(self.frozen)} killed={len(killed)}")
         if killed:
             await asyncio.sleep(0.2)  # their exit watches mark them ended before the count
+        return killed
 
     async def quiesce(self) -> str:
         """Close every socket, freeze the workspace's processes and sync the volume before the host stops the seat."""

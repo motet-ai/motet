@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-28
 
 Description:
     Agent configuration registry. Lookup from fully-qualified agent_id
@@ -32,6 +32,7 @@ Notes:
     - Built-in agents (core.default, core.motet_admin, core.subagent) registered at import.
     - ``core.subagent`` is ``builtin_subagent_config()``: rails on the AgentConfig,
       briefs formatted from those fields. Spawn reads the live registry entry.
+      Both briefs say that earlier tool results are not refreshed.
     - ``selectable=False`` agents are callable but omitted from new-chat pickers.
     - Use register_agent(AgentConfig(...)) for normal registration; base register(key, item,...) requires key == qualified id.
     - Canonical address is always ``{namespace}.{agent_id}`` (or ``core.{agent_id}``).
@@ -606,8 +607,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "answer it — do not interrogate the user for detail you do not need.\n"
     "\n"
     "Tool discovery: this turn's tool list is intentionally small. Motet hosts a "
-    "live catalog of server-side capabilities (first-party tools, MCP integrations, "
-    "workflows, memory, and more). Use core.tools_search to find a tool and get its "
+    "live catalog of capabilities (first-party tools, MCP integrations, "
+    "workflows, memory, tools that act on the person's own computer, and more). "
+    "Before you tell the person you have no tool for something, search for one. Use core.tools_search to find a tool and get its "
     "JSON schema in the observation, then core.tool_call with that canonical name "
     "and matching parameters. When calling core.tools_search, pass a short intent "
     "phrase describing the task (e.g. 'navigate to a website and take a "
@@ -629,6 +631,15 @@ MOTET_ADMIN_SYSTEM_PROMPT = (
 
 CORE_SUBAGENT_ID = "core.subagent"
 
+# A sub-agent's later turns hold its earlier tool results in full, and a model takes them for current. In the brief
+# from the first run on, because a line added later would change the prompt's start and lose the provider's cache.
+SUBAGENT_EARLIER_RESULTS_NOTE = (
+    "Tool results from before the latest request show how things were when you read them; they are not refreshed. "
+    "Use them as they are for what does not change, such as the text of a document or a message already read. "
+    "Before you state something that can change, such as a status, a booking, a schedule, an inbox or a price, call "
+    "the tool again."
+)
+
 
 def _subagent_brief_from_config(cfg: "AgentConfig", *, discover: bool) -> str:
     """Worker brief whose round limit comes from the same AgentConfig."""
@@ -647,7 +658,8 @@ def _subagent_brief_from_config(cfg: "AgentConfig", *, discover: bool) -> str:
         "when it reaches its cost or prompt-token limit. Other subagents may be "
         "working in the same workspace at the same time: change only the files "
         "your task names. When you finish, say what you did, what you found and "
-        "what is left."
+        "what is left.\n"
+        f"{SUBAGENT_EARLIER_RESULTS_NOTE}"
     )
 
 

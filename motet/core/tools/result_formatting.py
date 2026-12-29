@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-17
+Last Modified: 2026-12-24
 
 Description:
     Shared helpers for formatting tool results into small, human-readable previews
@@ -530,7 +530,64 @@ def format_tool_result_preview(tool_name: str, result: Any, *, max_chars: int = 
         return _cap_chars(str(result), max_chars=max_chars)
 
 
+#: The most characters of a tool result, and of an error result, that later turns' history keeps.
+HISTORY_RESULT_CHARS = 200
+HISTORY_ERROR_CHARS = 500
+
+
+def whole_result_text(result: Any, *, max_chars: int) -> Optional[str]:
+    """``result`` as text with nothing left out, when that fits ``max_chars``; else None.
+
+    A string is itself, an MCP result that holds only text is that text, and
+    anything else is its JSON. A result with binary content has no such text.
+    """
+    if result is None:
+        return ""
+    text = result if isinstance(result, str) else _only_mcp_text(result)
+    if text is None:
+        if isinstance(result, dict) and _looks_like_binary_payload(result):
+            return None
+        try:
+            text = json.dumps(result, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return None
+    return text if len(text) <= max_chars else None
+
+
+def _only_mcp_text(result: Any) -> Optional[str]:
+    """The text of an MCP result whose content is all text and says nothing else, or None."""
+    items = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(items, list) or not items:
+        return None
+    if not all(isinstance(i, dict) and i.get("type") == "text" and isinstance(i.get("text"), str) for i in items):
+        return None
+    text = "\n".join(i["text"] for i in items)
+    rest = {k: v for k, v in result.items() if k != "content" and v not in (None, False, {})}
+    return text if rest in ({}, {"structuredContent": {"result": text}}) else None
+
+
+def rest_of_result_hint(artifact_id: Optional[str]) -> str:
+    """How the model gets the part of a tool result that is no longer in front of it."""
+    if artifact_id:
+        from motet.core.tools.name_hints import model_tool_name
+
+        return (f"All of it is saved: call {model_tool_name('core.artifact_read')} with "
+                f"artifact_id \"{artifact_id}\" to read it.")
+    return ("The rest was not saved. Only running the tool again would give it: do that only if you need it "
+            "and running it again changes nothing.")
+
+
+def cut_result_note(artifact_id: Optional[str]) -> str:
+    """What a later turn is told beside a result its history holds only a preview of."""
+    return f"Cut: only a preview of this result is kept here. {rest_of_result_hint(artifact_id)}"
+
+
 __all__ = [
+    "HISTORY_ERROR_CHARS",
+    "HISTORY_RESULT_CHARS",
+    "cut_result_note",
+    "rest_of_result_hint",
+    "whole_result_text",
     "FAILED_TOOL_STATUSES",
     "RESULT_VIEW_KEY",
     "TOOL_OUTCOME_KEY",

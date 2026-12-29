@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     Unit tests for who may create, list and revoke service accounts over
@@ -146,6 +146,34 @@ def test_tenant_admin_creates_in_own_tenant_with_held_roles() -> None:
     assert kwargs["tenant_id"] == "acme"
     assert kwargs["roles"] == ["ci"]
     assert kwargs["created_by"] == "acme-admin"
+
+
+@pytest.mark.parametrize("read_back", [None, ConnectionError("no write is taken")])
+def test_a_create_that_cannot_be_read_back_is_undone(read_back: Any) -> None:
+    """The caller gets no token, so the account's row must not stay live in the record."""
+    with _manager() as manager:
+        if read_back is None:
+            manager.verify_service_account.side_effect = lambda _token: None
+        else:
+            manager.verify_service_account.side_effect = read_back
+        response = _client(TENANT_ADMIN).post(PATH, json={"name": "ci", "roles": ["ci"]})
+    assert response.status_code == 500
+    assert "sa_new" not in response.text
+    manager.discard_created.assert_called_once_with("sa_new")
+
+
+def test_an_erase_account_needs_the_admin_role_and_a_cost_account_needs_none() -> None:
+    refused, manager = _create(TENANT_ADMIN, {"scope": "erase"})
+    assert refused.status_code == 400 and "tenant-admin" in refused.json()["detail"]
+    manager.create_service_account.assert_not_called()
+    erase, manager = _create(TENANT_ADMIN, {"scope": "erase", "roles": ["tenant-admin"]})
+    assert erase.status_code == 201, erase.text
+    assert manager.create_service_account.call_args.kwargs["scope"] == "erase"
+    cost, manager = _create(TENANT_ADMIN, {"scope": "cost"})
+    assert cost.status_code == 201, cost.text
+    assert (manager.create_service_account.call_args.kwargs["scope"],
+            manager.create_service_account.call_args.kwargs["roles"]) == ("cost", [])
+    assert _create(TENANT_ADMIN, {"scope": "everything"})[0].status_code == 422
 
 
 def test_tenant_admin_creates_without_roles() -> None:

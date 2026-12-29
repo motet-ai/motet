@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     Registration takes a device's public key and returns its token once,
@@ -103,6 +103,17 @@ def test_a_person_lists_and_revokes_only_their_own_devices(redis: MemoryRedis) -
     theirs, _ = registry.register(principal_id="bob", tenant_id="acme", device_name="desktop", public_key=PUBLIC)
     listed = _client().get("/api/v1/devices").json()
     assert [d["device_id"] for d in listed] == [mine.device_id]
+    assert (listed[0]["connected"], listed[0]["tools"]) == (False, None)  # registered, never linked
+    # Linked: the list says it is connected and what it offered, by tool name.
+    from motet.core.devices import presence
+
+    mine_token = registry.register(principal_id="alice", tenant_id="acme", device_name="phone", public_key=PUBLIC)
+    presence.mark_online([registry.connect(mine_token[1], mine_token[0].device_id).identity], True)
+    presence.write_described("acme", mine_token[0].device_id, ["device_clipboard_read", "device_file_read", "nope"])
+    by_name = {d["device_name"]: d for d in _client().get("/api/v1/devices").json()}
+    assert by_name["phone"]["connected"] is True and by_name["laptop"]["connected"] is False
+    assert by_name["phone"]["tools"] == ["core.device_clipboard_read", "core.device_file_read"]
+    assert _client().delete(f"/api/v1/devices/{mine_token[0].device_id}").status_code == 204
     assert _client().delete(f"/api/v1/devices/{theirs.device_id}").status_code == 404
     assert _client().delete(f"/api/v1/devices/{mine.device_id}").status_code == 204
     assert _client().get("/api/v1/devices").json() == []

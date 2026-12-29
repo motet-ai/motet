@@ -1,7 +1,7 @@
-# Motet - Agent Instructions (evaluation snapshot)
+# Motet - Agent Instructions (public release)
 
-This repository is a Motet evaluation snapshot. See `PUBLIC_RELEASE.md` for the
-release version and `EVALUATION_TERMS.md` for access terms.
+This repository is a public release of Motet. See `PUBLIC_RELEASE.md` for the
+release version and `LICENSE` for which license covers each folder.
 
 ## Architecture (start here)
 
@@ -36,7 +36,10 @@ build bundles, call APIs, and operate the stack.
 
 ## Boundaries
 
-- Evaluation use only; see `EVALUATION_TERMS.md` (including the AI/ML training and
-  retention restrictions before submitting source to third-party services).
+- Licenses differ by folder. The SDK (`motet-sdk/`), the client packages and their
+  sample app are Apache 2.0, the published docs are CC BY 4.0, and the runtime
+  (`motet/`) and everything else are FSL-1.1-ALv2, which allows any use but a
+  competing one. `LICENSE` has the full map; moving code between folders can
+  change its license.
 - Unsolicited pull requests are not accepted; extend Motet with a bundle instead
   (`docs/developer_onboarding/your-first-bundle.md`).

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     ``motet device register`` writes a device's home and the device
@@ -35,7 +35,12 @@ Description:
       everything off when absent. The CLI writes it (``save_config``) and
       the runtime reads it (``load_config``);
     - ``runtime.pid`` and ``runtime.log`` while the runtime runs in the
-      background.
+      background;
+    - ``link.json``: what the running runtime last said about its link
+      (``save_link_state``): ``connecting``, ``connected`` (a relay holds
+      it, so the person's agents reach the device), ``linked`` (the
+      organization's broker is attached), ``failed`` or ``refused`` with
+      the error, since when, and the runtime's pid.
 
 Dependencies:
     - motet_sdk.link.noise: KeyPair (needs the ``link`` extra)
@@ -51,6 +56,8 @@ Usage:
     check_exec_network_hosts(["GitHub.com", "*.npmjs.org"])   # ["github.com", "*.npmjs.org"]; ValueError for a URL
     check_exec_deny(["git push *"])   # ["git push *"]; ValueError for an empty or multi-line pattern
     exec_warnings(config, platform.system())   # what the person should know about how commands run
+    save_link_state(home, LINK_FAILED, error="certificate verify failed")   # the runtime, at each change
+    load_link_state(home, pid)     # {"state": "failed", "error": "...", "since": "...", "pid": 4711} or None
 
 Notes:
     - A key or registration file other users can read is refused, not used.
@@ -81,8 +88,9 @@ import os
 import re
 import stat
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, List, Optional
 
 KEY_FILE = "device.key"
 REGISTRATION_FILE = "device.json"
@@ -90,6 +98,16 @@ RELAY_CA_FILE = "relay-ca.pem"
 CONFIG_FILE = "config.json"
 PID_FILE = "runtime.pid"
 LOG_FILE = "runtime.log"
+LINK_FILE = "link.json"
+# What the runtime says about its link (``link.json``).
+LINK_CONNECTING = "connecting"
+LINK_CONNECTED = "connected"
+LINK_LINKED = "linked"
+LINK_FAILED = "failed"
+LINK_REFUSED = "refused"
+LINK_STATES = (LINK_CONNECTING, LINK_CONNECTED, LINK_LINKED, LINK_FAILED, LINK_REFUSED)
+# The states in which the person's agents reach the device.
+LINK_UP_STATES = (LINK_CONNECTED, LINK_LINKED)
 # What the person turns on, each off until they do.
 SWITCHES = ("exec", "clipboard", "processes")
 CONFIG_KEYS = ("folders", *SWITCHES, "exec_unsandboxed", "max_calls", "exec_env", "exec_read", "exec_network_hosts",
@@ -283,6 +301,32 @@ def load_config(home: Path) -> Dict[str, Any]:
     return {key: raw[key] for key in CONFIG_KEYS if key in raw}
 
 
+def save_link_state(home: Path, state: str, *, error: Optional[str] = None) -> None:
+    """Write what the running runtime says about its link (``link.json``), with the time and its pid."""
+    if state not in LINK_STATES:
+        raise ValueError(f"unknown link state: {state!r}")
+    record = {"state": state, "error": error, "pid": os.getpid(),
+              "since": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    path = home / LINK_FILE
+    scratch = path.with_suffix(".json.tmp")
+    scratch.write_text(json.dumps(record), encoding="utf-8")
+    os.replace(scratch, path)
+
+
+def load_link_state(home: Path, pid: Optional[int]) -> Optional[Dict[str, Any]]:
+    """What the runtime with this ``pid`` last said about its link; None when it has said nothing yet (or the
+    file is another run's, or unreadable)."""
+    if pid is None:
+        return None
+    try:
+        record = json.loads((home / LINK_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("pid") != pid or record.get("state") not in LINK_STATES:
+        return None
+    return record
+
+
 def save_config(home: Path, config: Dict[str, Any]) -> Path:
     unknown = set(config) - set(CONFIG_KEYS)
     if unknown:
@@ -299,6 +343,8 @@ def save_config(home: Path, config: Dict[str, Any]) -> Path:
 
 __all__ = [
     "CONFIG_FILE", "CONFIG_KEYS", "DeviceRegistration", "EXEC_ENV_ALWAYS", "EXEC_ENV_RESERVED_PREFIX", "KEY_FILE", "LOG_FILE", "NETWORK_LOCAL_WARNING", "PID_FILE",
+    "LINK_CONNECTED", "LINK_CONNECTING", "LINK_FAILED", "LINK_FILE", "LINK_LINKED", "LINK_REFUSED", "LINK_STATES",
+    "LINK_UP_STATES", "load_link_state", "save_link_state",
     "REGISTRATION_FILE", "RELAY_CA_FILE", "SANDBOXED_SYSTEMS", "SWITCHES", "UNSANDBOXED_WARNING", "check_exec_deny",
     "check_exec_env",
     "canonical_host", "check_exec_network_hosts", "check_exec_read", "host_allowed",

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     Persist one turn's canonical transcript to conversation-scoped memory.
@@ -29,6 +29,8 @@ Description:
     (``tool_failed``, ``timeout`` ...), the same code the stream frame had.
 
     A row stores the turn's user message, tool items and assistant reply.
+    A sub-agent's reply row stores the run's own messages (``ran``) in place
+    of items rebuilt from the tool records.
     System messages are never stored: the agent prompt, skill catalog and
     memory context are rebuilt each turn.
 
@@ -60,7 +62,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 import structlog
@@ -473,18 +475,67 @@ def _is_sub_agents_own_conversation(motet: Any, conversation_id: Optional[str], 
         conversation_id, tenant_id=getattr(motet, "tenant_id", None))
 
 
-def _stored_call_ids(motet: Any, conversation_id: Optional[str]) -> Set[str]:
-    """The ids of the tool calls the conversation's stored turns hold."""
+def _stored_calls(motet: Any, conversation_id: Optional[str],
+                  task_ids: Optional[Sequence[str]] = None) -> List[ToolCallRequest]:
+    """The tool calls the conversation's stored turns hold, oldest first; with ``task_ids``, those tasks' alone."""
     from .transcript_codec import deserialize_transcript_items
 
     rows = motet.memory.recall_conversation(
         conversation_id=conversation_id, types=["conversation_transcript"], limit=500)
-    return {
-        item.call_id
-        for row in rows or []
-        for item in deserialize_transcript_items((getattr(row, "metadata", None) or {}).get("items"))
-        if isinstance(item, ToolCallRequest)
-    }
+    held = [getattr(row, "metadata", None) or {} for row in rows or []]
+    if task_ids is not None:
+        held = [metadata for metadata in held if metadata.get("task_id") in task_ids]
+    calls: List[ToolCallRequest] = []
+    for metadata in sorted(held, key=lambda metadata: int(metadata.get("sequence") or 0)):
+        for item in deserialize_transcript_items(metadata.get("items")):
+            if isinstance(item, ToolCallRequest):
+                calls.append(item)
+            elif isinstance(item, Message):
+                calls.extend(item.tool_calls_canonical or [])
+    return calls
+
+
+def _stored_call_ids(motet: Any, conversation_id: Optional[str]) -> Set[str]:
+    """The ids of the tool calls the conversation's stored turns hold."""
+    return {call.call_id for call in _stored_calls(motet, conversation_id)}
+
+
+def not_stored_yet(motet: Any, conversation_id: Optional[str], ran: List[Message]) -> List[Message]:
+    """``ran`` without the calls, and their results, that a row of an earlier slice already holds.
+
+    A slice before a suspension may have stored a row (a sign-in stop does), and the resumed run holds those
+    messages again, at its start. So only leading calls that repeat the last ones stored are left out: the same
+    call made again later is a call of its own. When the rows cannot be read, all of ``ran`` is kept: a call
+    stored twice is better than one lost.
+    """
+    from ..tools.tool_transcripts import earlier_task_ids
+
+    def key(call: ToolCallRequest) -> Tuple[str, str, str]:
+        return (call.call_id, call.tool_name, call.arguments_json or "")
+
+    earlier = earlier_task_ids(motet)
+    if not earlier:
+        return ran
+    try:
+        stored = [key(call) for call in _stored_calls(motet, conversation_id, earlier)]
+    except Exception as exc:
+        logger.warning("earlier_slice_calls_not_read", conversation_id=conversation_id, error=str(exc),
+                       error_type=type(exc).__name__, exc_info=True)
+        return ran
+    own = [key(call) for message in ran for call in message.tool_calls_canonical or []]
+    held = next((n for n in range(min(len(stored), len(own)), 0, -1) if stored[-n:] == own[:n]), 0)
+    left_out: Set[Optional[str]] = set()
+    kept: List[Message] = []
+    for message in ran:
+        if message.tool_calls_canonical:
+            repeated, calls = message.tool_calls_canonical[:held], message.tool_calls_canonical[held:]
+            left_out = {call.call_id for call in repeated}
+            held -= len(repeated)
+            if calls:
+                kept.append(message.model_copy(update={"tool_calls_canonical": calls}))
+        elif message.role != "tool" or message.tool_call_id not in left_out:
+            kept.append(message)
+    return kept
 
 
 def resolve_transcript_agent_id(
@@ -580,6 +631,7 @@ def store_turn_transcript(
     history_sent: Optional[Dict[str, Any]] = None,
     summaries_from_invocations: bool = False,
     joined: Optional[List[Message]] = None,
+    ran: Optional[List[Message]] = None,
 ) -> Dict[str, Any]:
     """
     Persist this turn as one conversation_transcript memory (impl-070).
@@ -607,7 +659,9 @@ def store_turn_transcript(
     the person stopped has no loop result to read them from); a call that
     only started is not among them. ``joined`` are the messages that joined a
     turn whose first message has its own row already (a sub-agent's brief);
-    otherwise they are found in ``messages``.
+    otherwise they are found in ``messages``. ``ran`` are a loop's own replies
+    that called tools and their results, stored in place of the tool records;
+    the caller leaves out what an earlier row holds (``not_stored_yet``).
 
     Returns:
         Dict with canonical_transcript_stored, conversation_stored, items_stored (1),
@@ -736,6 +790,7 @@ def store_turn_transcript(
             pending_action=pending_marker,
             assistant_metadata=assistant_metadata,
             joined=during,
+            ran=ran,
         )
         transcript_payload = serialize_transcript_items(items)
         display_thinking = display_thinking_fields(thinking_text, thinking_ms)

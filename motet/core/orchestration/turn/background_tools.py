@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-24
 
 Description:
     ``core.tool_call`` with ``wait: false`` starts its target and returns a
@@ -133,8 +133,10 @@ def background_call(data: BackgroundCallData) -> Dict[str, Any]:
     from motet.core.commands.decorator import get_motet_context
     from motet.core.commands.response_models import CommandExecutionError
     from motet.core.commands.suspend_policy import suspend_turn_waits
+    from motet.core.execution.workspace_seat_client import BACKGROUND_CALL_KEY
 
     ctx, to = get_motet_context(), data.reports_to
+    ctx.metadata[BACKGROUND_CALL_KEY] = to["call_id"]  # its commands take their turns apart from the agent's own
     call_id, begins = to["call_id"], getattr(ctx, "replaying", False) is not True
     command: Any
     child: Any

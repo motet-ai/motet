@@ -5,30 +5,35 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-19
+Last Modified: 2026-12-26
 
 Description:
     A deploy re-bakes the seat hosts, and the seats that were running
     through it keep the build they started on (the host agent adopts
     them). Each host reports those seats as ``stale_seat_ids`` in its
-    observation; ``roll_pass`` replaces them, one seat at a time per
-    tenant, so no command in flight is cut:
+    observation; ``roll_pass`` replaces them. A seat's running commands
+    get ``BUSY_WAIT_S`` to finish before it is stopped; the pass never
+    sits through that wait: it leaves the seat and the next one looks again.
 
     - **Workers: surge, then drain.** A new worker is ensured for the
       tenant first (``core.ensure_tenant_seat`` sent as ``system:seat-roll``:
       it starts on the host's build, a blank claimed for the tenant); once
       it is up, the old
-      one leaves routing and drains (``drain_worker_seat``). The tenant
+      one leaves routing, and once it runs no command it drains
+      (``drain_worker_seat``). The tenant
       never has fewer workers than before. When the replacement cannot
       start, the old worker keeps serving and the tenant is reported.
-    - **Bundle seats: drain, then wake** (``drain_and_rewake_bundle_seat``);
-      their hibernate drains their in-flight commands.
-    - **Media seats: drain** (``drain_side_seat``); the next media command
+    - **Bundle seats: drain, then wake** (``drain_and_rewake_bundle_seat``)
+      at a moment they run no command. Nothing stands in for them, so they
+      stay in routing until then.
+    - **Media seats: drain** (``drain_side_seat``) at such a moment; the
+      next media command
       wakes them on the host's build. The **device broker seat** drains the
       same way; its devices wait on the relay.
-    - **Workspace seats** hibernate (their volume is kept) and wake on the
+    - **Workspace seats** hibernate (their volume is kept) once their tenant
+      has no command in flight, and wake on the
       host's build at their next use; a fresh one (made for one call) is
-      discarded instead. An **MCP server seat** is released when its
+      discarded instead. A stop ends the call a workspace runs at once. An **MCP server seat** is released when its
       tenant has no command in flight, and the next call's ensure starts
       it on the host's build.
     - **A seat of a role this build does not run** (its record names a
@@ -53,9 +58,17 @@ Usage:
     python -m motet.core.distributed.seats.roll status    # prints ROLL_STATUS {json}
 
 Notes:
-    - One pass rolls at most one worker per tenant and every bundle,
-      workspace, MCP server and blank seat on the list; the job runs again
-      15 seconds later.
+    - One pass starts at most one replacement worker per tenant and takes
+      every bundle, workspace, MCP server and blank seat on the list; the
+      job runs again 15 seconds later.
+    - A command still running when its seat's wait ends has the seat's own
+      drain (``MOTET_FC_DRAIN_TIMEOUT``) left, then fails; in a workspace it
+      is ended at once. An MCP server seat's wait has no end.
+    - A worker that waits runs beside its replacement, so at most
+      ``MAX_WAITING_WORKERS`` wait at once on the whole fleet; other busy
+      ones serve on the older build until one is done or they are idle.
+    - When a wait began is kept in the registry (``begin_roll_wait``), so a
+      platform restart goes on with it.
     - A host whose observation is older than ``OBSERVATION_FRESH_SECONDS``
       says nothing: its seats are neither stale nor current until it answers.
     - A host's seats roll only once its goldens are cut from its new disks
@@ -78,6 +91,12 @@ from motet.core.seat import roles
 logger = structlog.get_logger(__name__)
 
 STATUS_MARKER = "ROLL_STATUS"
+
+#: How long the roll leaves a seat's running commands to finish before it stops the seat: the time limit of a model
+#: call and of a tool call, the longest single steps a turn waits for.
+BUSY_WAIT_S = 300.0
+#: Workers waiting for their commands at once, on the whole fleet: each holds its memory beside its replacement's.
+MAX_WAITING_WORKERS = 8
 
 
 def _split_reported(reg: Any, by_host: Dict[str, Dict[str, Any]]) -> tuple:
@@ -167,19 +186,67 @@ def _outcome(record: Any, ok_action: str, ok: bool, error: str = "", **detail: A
             **({} if ok else {"error": error or "failed"})}
 
 
-def _surge_then_drain(tenant_id: str, record: Any) -> Dict[str, Any]:
-    """One more worker on the host's build, then the old one out of routing and drained."""
-    from motet.core.distributed.seats.tenant import drain_worker_seat, mint_tenant_seat_id
+def _wait(record: Any, reason: str) -> Dict[str, Any]:
+    """One seat's line in a roll pass that leaves it for a later one."""
+    return {"seat_id": record.seat_id, "role": record.role, "action": "waiting", "reason": reason}
 
-    replacement = mint_tenant_seat_id()
-    try:
-        started = ensure_replacement_worker(tenant_id, replacement)["worker_id"]
-    except Exception as exc:
-        logger.error("seat_roll_surge_failed", tenant_id=tenant_id, old_seat=record.seat_id, error=str(exc),
-                     exc_info=True)
-        return _outcome(record, "replaced", False, f"the replacement could not start: {exc!r}")
+
+def _still_waits(tenant_id: str, record: Any, registry: Any) -> bool:
+    """Whether the seat's running commands have time left; the wait starts here when it has not begun."""
+    now = time.time()
+    waited = now - registry.begin_roll_wait(record, now)
+    if waited < BUSY_WAIT_S:
+        return True
+    logger.warning("seat_roll_wait_ended_busy", tenant_id=tenant_id, seat_id=record.seat_id, role=record.role,
+                   waited_seconds=round(waited), note="stopped with commands still running")
+    return False
+
+
+def _replace_worker(tenant_id: str, record: Any, registry: Any, *, waiting: bool) -> Dict[str, Any]:
+    """One more worker on the host's build, then the old one out of routing, and drained once it runs no command.
+
+    ``waiting``: an earlier pass started the replacement and left the old
+    worker to finish its commands.
+    """
+    from motet.core.distributed.seats.tenant import drain_worker_seat, leave_routing_for_roll, mint_tenant_seat_id
+
+    detail: Dict[str, Any] = {}
+    if not waiting:
+        try:
+            detail["replacement"] = ensure_replacement_worker(tenant_id, mint_tenant_seat_id())["worker_id"]
+        except Exception as exc:
+            logger.error("seat_roll_surge_failed", tenant_id=tenant_id, old_seat=record.seat_id, error=str(exc),
+                         exc_info=True)
+            return _outcome(record, "replaced", False, f"the replacement could not start: {exc!r}")
+        # Before it leaves routing: a pass that stops here is not followed by a second replacement.
+        registry.begin_roll_wait(record, time.time())
+    running = leave_routing_for_roll(tenant_id, record.seat_id)
+    if running and _still_waits(tenant_id, record, registry):
+        return {**_wait(record, f"commands in flight: {running}"), **detail}
     drained = drain_worker_seat(tenant_id, record.seat_id)
-    return _outcome(record, "replaced", drained["success"], drained["error"], replacement=started, drain=drained)
+    return _outcome(record, "replaced", drained["success"], drained["error"], drain=drained, **detail)
+
+
+def _roll_workers(tenant_id: str, workers: List[Any], registry: Any, room: int) -> List[Dict[str, Any]]:
+    """The workers already leaving, each looked at again; then one more replaced (a busy one while the fleet has ``room``)."""
+    from motet.core.distributed.seats.tenant import seat_commands
+
+    leaving = registry.roll_waits(workers)
+    fresh = [r for r in workers if r.seat_id not in leaving]
+    # One replacement started per pass: the tenant keeps its capacity while each is replaced.
+    turn = [(r, True) for r in workers if r.seat_id in leaving] + [(r, False) for r in fresh[:1]]
+    done: List[Dict[str, Any]] = []
+    for record, waiting in turn:
+        try:
+            if not waiting and room <= 0 and seat_commands(tenant_id, record.seat_id):
+                done.append(_wait(record, f"{MAX_WAITING_WORKERS} workers are already finishing their commands"))
+                continue
+            done.append(_replace_worker(tenant_id, record, registry, waiting=waiting))
+        except Exception as exc:
+            logger.error("seat_roll_seat_failed", tenant_id=tenant_id, seat_id=record.seat_id, role=record.role,
+                         error=str(exc), exc_info=True)
+            done.append(_outcome(record, "replaced", False, str(exc)))
+    return done
 
 
 def _discard_unknown_role(tenant_id: str, record: Any) -> Dict[str, Any]:
@@ -191,19 +258,27 @@ def _discard_unknown_role(tenant_id: str, record: Any) -> Dict[str, Any]:
     return _outcome(record, "retired", bool(answer.get("success")), str(answer.get("error") or "stop failed"))
 
 
-def _roll_tenant(tenant_id: str, records: List[Any], registry: Any) -> List[Dict[str, Any]]:
+def _roll_tenant(tenant_id: str, records: List[Any], registry: Any, room: int) -> List[Dict[str, Any]]:
     from motet.core.distributed.seats.tenant import (
         drain_and_rewake_bundle_seat,
         ON_DEMAND_ROLES,
         drain_side_seat,
         release_mcp_server_seat,
         release_workspace_seat,
+        seat_commands,
     )
 
     done: List[Dict[str, Any]] = []
     for record in records:
         try:
-            if record.role == roles.BUNDLE.name:
+            if (record.role == roles.BUNDLE.name or record.role in ON_DEMAND_ROLES) \
+                    and seat_commands(tenant_id, record.seat_id) and _still_waits(tenant_id, record, registry):
+                done.append(_wait(record, "commands in flight"))
+            elif record.role == roles.WORKSPACE.name and not _quiet(tenant_id, registry) \
+                    and _still_waits(tenant_id, record, registry):
+                # Which command uses the workspace is not known here, so any of the tenant's holds it.
+                done.append(_wait(record, "commands in flight"))
+            elif record.role == roles.BUNDLE.name:
                 outcome = drain_and_rewake_bundle_seat(tenant_id, record.seat_id)
                 done.append(_outcome(record, "replaced", outcome["success"], outcome["error"], drain=outcome))
             elif record.role in ON_DEMAND_ROLES:
@@ -220,8 +295,7 @@ def _roll_tenant(tenant_id: str, records: List[Any], registry: Any) -> List[Dict
                                                       generation=record.generation)
                     done.append(_outcome(record, "released", outcome["success"], str(outcome.get("error") or "")))
                 else:
-                    done.append({"seat_id": record.seat_id, "role": record.role, "action": "waiting",
-                                 "reason": "commands in flight"})
+                    done.append(_wait(record, "commands in flight"))
             elif record.role not in roles.ROLES:
                 done.append(_discard_unknown_role(tenant_id, record))
         except Exception as exc:
@@ -229,10 +303,7 @@ def _roll_tenant(tenant_id: str, records: List[Any], registry: Any) -> List[Dict
                          error=str(exc), exc_info=True)
             done.append(_outcome(record, "replaced", False, str(exc)))
     workers = [r for r in records if r.role == roles.WORKER.name]
-    if workers:
-        # One per pass: the tenant keeps its capacity while each is replaced.
-        done.append(_surge_then_drain(tenant_id, workers[0]))
-    return done
+    return done + _roll_workers(tenant_id, workers, registry, room)
 
 
 def _discard_blank(record: Any) -> Dict[str, Any]:
@@ -260,11 +331,14 @@ def roll_pass(*, registry: Any = None, now: Optional[float] = None) -> Dict[str,
     for record in seats:
         by_tenant.setdefault(record.tenant_id or "", []).append(record)
     report: Dict[str, Any] = {"stale": len(seats), "tenants": {}, "waiting": waiting}
+    waiting_workers = len(reg.roll_waits([r for r in seats if r.role == roles.WORKER.name]))
     for tenant_id, records in sorted(by_tenant.items()):
         if not tenant_id:
             report["tenants"]["(blank)"] = [_discard_blank(r) for r in records]
             continue
-        report["tenants"][tenant_id] = _roll_tenant(tenant_id, records, reg)
+        done = _roll_tenant(tenant_id, records, reg, MAX_WAITING_WORKERS - waiting_workers)
+        waiting_workers += sum(1 for d in done if d["action"] == "waiting" and "replacement" in d)
+        report["tenants"][tenant_id] = done
     report["seconds"] = round(time.monotonic() - started, 2)
     logger.info("seat_roll_pass", stale=report["stale"], tenants=sorted(report["tenants"]), seconds=report["seconds"],
                 kept=[d["seat_id"] for ds in report["tenants"].values() for d in ds if d.get("action") in ("kept", "waiting")])
@@ -281,7 +355,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     return 0
 
 
-__all__ = ["STATUS_MARKER", "ensure_replacement_worker", "roll_pass", "roll_status"]
+__all__ = ["BUSY_WAIT_S", "MAX_WAITING_WORKERS", "STATUS_MARKER", "ensure_replacement_worker", "roll_pass", "roll_status"]
 
 
 if __name__ == "__main__":

@@ -47,9 +47,8 @@ motet local manage
 ```bash
 pip install motet-device                                   # the device runtime (brings the motet CLI)
 motet auth login --api-url https://motet.example.com   # once per API URL
-motet device register --name my-laptop --share ~/work --exec
-motet device start
-motet device status
+motet device connect --share ~/work --exec                 # signs in if needed, registers, starts; --at-login to keep it
+motet device status                                        # running? connected? the last error if not
 ```
 
 See [Connect your machine as a device](./connect-your-machine-as-a-device.md) for what each setting turns on.
@@ -135,7 +134,7 @@ motet deploy list
 | See the services your lockbox lists (ones you have, or that something installed asks for) and the others you can add | `motet lockbox list` |
 | Manage workers | `motet workers health` / `motet workers readiness` |
 | Inspect stack Motet versions | `motet version` (`motet --version` is the local package only) |
-| Connect your machine as a device | `motet device register` / `motet device start` — [details](./connect-your-machine-as-a-device.md) |
+| Connect your machine as a device | `motet device connect` — [details](./connect-your-machine-as-a-device.md) |
 | List schedules | `motet schedules list` (runs as count/max and the end time) |
 | Create a schedule that stops on its own | `motet schedules create --command-type core.model_list --schedule-type recurring --interval-seconds 3600 --max-executions 24 --until 2026-12-31T00:00:00Z` |
 | Manage surfaces catalog | `motet surfaces list` / `create` / `delete` |
@@ -153,7 +152,7 @@ motet deploy list
 
 | Group | Description | Subcommands |
 |-------|-------------|-------------|
-| **device** | Connect this machine to your organization as a **device**: register it (its key is made here), choose what it shares and turns on (with `--exec-deny PATTERN` for commands it refuses itself and `--exec-escalation` for commands you approve to run outside its sandbox), and run the device runtime (`motet-device`) that links it to your organization's agents. `rules` keeps your own command rules for a device on the platform: a pattern (`git push *`) and allow, ask or deny. | `register`, `configure`, `start`, `stop`, `status`, `logs`, `list`, `revoke`, `rules ls\|add <pattern> allow\|ask\|deny\|rm <rule_id>` (`--device`, `--profile`) |
+| **device** | Connect this machine to your organization as a **device**: `connect` does it in one step (sign in if needed, register, start; `--at-login` starts it at each login); or step by step: register it (its key is made here), choose what it shares and turns on (with `--exec-deny PATTERN` for commands it refuses itself and `--exec-escalation` for commands you approve to run outside its sandbox), and run the device runtime (`motet-device`) that links it to your organization's agents. `rules` keeps your own command rules for a device on the platform: a pattern (`git push *`) and allow, ask or deny. | `connect`, `register`, `configure`, `start`, `stop`, `status`, `logs`, `list`, `revoke`, `rules ls\|add <pattern> allow\|ask\|deny\|rm <rule_id>` (`--device`, `--profile`) |
 
 Conceptual overview: [Worker System & Routing](./worker-system-routing.md#devices). Setup walkthrough: [Connect your machine as a device](./connect-your-machine-as-a-device.md).
 
@@ -172,7 +171,7 @@ Conceptual overview: [Worker System & Routing](./worker-system-routing.md#device
 | **identity** | Current principal and tenant (API: /api/v1/identity). | `me`, `tenant`, `grants` |
 | **org** | The organization commands act in (`X-Motet-Organization`): your organizations, and the default for this API URL's stored sign-in. | `list`, `use ORG`, `use --clear`; root `--org ORG` |
 | **lockbox** | Your lockbox: the accounts and tokens agents and tools use for you (API: /api/v1/lockbox; the sign-in flow is /api/v1/oauth). `connect` signs in to a service in your browser and waits for the callback; `add` saves a token read from standard input, never an argument; no command prints a value. The lockbox is a person's own entries (the accounts they signed in to and the tokens they pasted, each with where it is used and what may use it, its value never returned); the vault is the raw store beneath it, an organization's and the platform's rows by id. | `list` (`--json`), `show <entry>` (`--json`), `connect <service>` (`--this-project`, `--no-browser`, `--no-wait`, `--timeout`), `add <entry>` (`--this-project`, `--allow <server>`, `--json`), `allow <entry> <server>` (`--off`), `refresh <service>`, `remove <entry>` (`--scope project\|organization`, `--yes`); `org list` (`--tenant-id`, `--json`), `org add <entry>` (`--this-project`), `org check <entry>`, `org use <entry> <server>` (`--off`), `org share <entry> <principal>` (`--stop`), `org remove <entry>` (`--scope`, `--yes`): the organization's own entries, for its admins |
-| **service-account** | Manage service account tokens for automation. `create` also binds OpenAI-compatible API policy via `--facade-mode` and `--allowed-models`. | `create`, `list`, `revoke` |
+| **service-account** | Manage service account tokens for automation. `create --scope` says what the token reaches: `deploy` (the default), `api`, `cost` (the cost reads only) or `erase` (deleting all of a person's data only, with `--roles tenant-admin`). `create` also binds OpenAI-compatible API policy via `--facade-mode` and `--allowed-models`. | `create`, `list`, `revoke` |
 
 API commands authenticate with the first of: `MOTET_JWT_TOKEN`, `MOTET_SERVICE_ACCOUNT_TOKEN`, or the sign-in stored for the command's `--api-url` by `auth login` / `store-token` (`~/.motet/credentials.json`). With no token, the CLI uses dev header auth only when `MOTET_TENANT_ID` is set (`MOTET_PRINCIPAL_ID` defaults to `cli-user`). Otherwise the command fails ("Not signed in to <url>") and names these options. With any credential, `MOTET_PROJECT_ID` sends `X-Project-Id`, the project the request works in; without it the API uses the token's project, else `default`.
 
@@ -235,7 +234,7 @@ The groups an organization's admin uses are on [CLI reference for admins](./cli-
 | **audit** | The command audit record (API: /api/v1/audit): your commands, a tenant's for its admin, any tenant (or every tenant) for the platform. `list` filters by principal, command type, status, conversation, task and time and prints the next page's cursor; `principals` finds people to filter by; `tasks` lists recent tasks one row each (last 24 hours by default; `--started-by core.agent_turn` keeps the tasks one command type started) and `task <id>` prints one task's commands in order with the tool, workflow or model each acted on. Metadata only, on every stack. `content <command_id>` prints one command's inputs and result through the access check: yours, or another person's inside a case or with `--reason`. | `list`, `principals [q]`, `tasks`, `task <task_id>`, `content <command_id> [--reason]` (`--tenant-id`, `--json`) |
 | **handlers** | A tenant's bundle event handlers and their deliveries (API: /api/v1/handlers; tenant or platform admin). | `list`, `get`, `pause`, `resume`, `replay` |
 | **webhooks** | A tenant's webhook sources (API: /api/v1/webhooks; tenant or platform admin); `send` signs and posts a test body to a generic source. | `list`, `create`, `rotate`, `enable`, `disable`, `delete`, `send` |
-| **cost** | Cost tracking, budget and seat time (API: /api/v1/cost). | `summary`, `summary-by-principal`, `usage`, `conversation <id>`, `budget`, `budget-set`, `events`, `seats` |
+| **cost** | Cost tracking, budget and seat time (API: /api/v1/cost). | `summary`, `summary-by-principal`, `people`, `usage`, `conversation <id>`, `budget`, `budget-set`, `events`, `seats` |
 | **debug** | Debug API, served only by a developer stack in debug mode: one command's data and result, routing statistics, traces. A task's flow is `audit task`. | `command`, `routing-stats`, `traces list`, `trace` |
 | **docs** | The developer onboarding docs this stack serves (API: /api/v1/developer-docs). | `list`, `search <q>`, `get <id> [--out FILE]` (`--json`) |
 | **mcp** | Organizations' MCP servers and their state: running, not_started (a server's seat starts on its first call), failed (its last start did not succeed) or disabled (API: /api/v1/mcp/servers); `restart` ends a server's running seats, `disable` and `enable` turn it off and on for its organization, and all three need the platform role. `--tenant-id` names the organization; omitted, the CLI takes the one `mcp list` shows the server for. `mcp server` is the organization's own servers, by URL or from an image (API: /api/v1/mcp/tenant-servers, tenant-admin): check a URL, add one (sign-in, review, turn on; an image server is listed from a draft, which takes minutes), list, show, review again, replace a key, remove. `mcp gallery` is the servers it installs from their publishers (API: /api/v1/mcp/gallery, tenant-admin): list, install or review an update with your review, remove. | `list` (`--tenant-id`, `--json`), `restart <id>`, `enable <id>`, `disable <id>` (`--tenant-id`); `server check <url>`, `server add <id> --url` (`--key`/`--key-stdin`, `--key-header`, `--scope organization\|project\|person`, `--per-conversation`, `--client-id`, `--on`/`--off`/`--approve`/`--no-rule`, `--trust-changes`/`--no-trust-changes`, `--yes`) or `server add <id> --image <name@sha256:...\|name:tag> --command <program>` (a tag is pinned to its digest and its image's program taken when `--command` is omitted; `--arg`, `--env NAME=value`, `--key-env`, `--size`), `server import <server.json>` (`--choice`, `--id`), `server list`, `server show <id>`, `server review <id>` (`--trust-changes`/`--no-trust-changes`: whether the organization trusts the server to change its tools while it runs), `server key <id>`, `server remove <id> --yes` (`--tenant-id`, `--json`); `gallery list`, `gallery add <id>` (`--scope`, `--per-conversation`, `--on`/`--off`/`--approve`/`--no-rule`, `--trust-changes`/`--no-trust-changes`, `--yes`), `gallery remove <id> --yes` |
@@ -330,11 +329,11 @@ For quick scanning, all top-level groups in alphabetical order. For option-level
 | **chat** | `--message`, `--agent`, `--stream`, `--json`, `--new`, `--provider`, `--model-name`, `--model-profile`, `--api-url` |
 | **command** | `list`, `info`, `run` |
 | **conversations** | `list`, `get`, `clear`, `rename`, `delete`, `people [--owner]`, `admin-open <id> [--reason] [--export]`, `admin-delete <id> [--reason]` (`--tenant-id`, `--project-id`) |
-| **cost** | `summary`, `summary-by-principal`, `usage`, `conversation <id>`, `budget`, `budget-set`, `events`, `seats` (`--days`, `--start`, `--tenant-id`, `--json`) |
+| **cost** | `summary`, `summary-by-principal`, `people` (`--from`, `--to`, `--provider`, `--principal-id`, `--limit`, `--all`, `--json`), `usage`, `conversation <id>`, `budget`, `budget-set`, `events`, `seats` (`--days`, `--start`, `--tenant-id`, `--json`) |
 | **debug** | `command`, `routing-stats`, `traces list`, `trace` |
 | **deploy** | `git-deploy`, `dir-deploy`, `list`, `packages`, `namespaces`, `install`, `withdraw`, `status`, `validate [DIR]`, `propagate`, `schedules`, `seats`, `rollback`, `undeploy`, `history` |
 | **docs** | `list`, `search <q>`, `get <id> [--out FILE]` (`--json`) |
-| **device** | `register`, `configure`, `start`, `stop`, `status`, `logs`, `list`, `revoke`, `rules ls\|add\|rm` |
+| **device** | `connect`, `register`, `configure`, `start`, `stop`, `status`, `logs`, `list`, `revoke`, `rules ls\|add\|rm` |
 | **events** | `stream`, `stats` |
 | **grants** | `disable <principal_id>`, `enable <principal_id>`, `sign-out <principal_id>`, `disabled`, `revoke <jti>` (`--tenant-id`, `--json` on `disabled`) |
 | **health** | (no subcommand), `agents`, `connections`, `devices` (`--hours`, `--tenant-id`, `--json`) |
@@ -346,7 +345,7 @@ For quick scanning, all top-level groups in alphabetical order. For option-level
 | **memories** | `list`, `search`, `search --conversations`, `remember`, `edit`, `confirm`, `forget`, `forget-chat <conversation>`, `admin summary`, `admin person`, `admin view`, `admin export`, `admin forget-person`, `admin project list\|remember\|forget\|approve\|reject\|forget-bundle`, `admin policy show\|set` |
 | **models** | `--provider`, `--api-url`, `--json`; `profile get [name]`, `profile set [name] --file` |
 | **lockbox** | `list`, `show <entry>` (`--json`), `connect <service>` (`--this-project`, `--no-browser`, `--no-wait`, `--timeout`), `add <entry>` (`--this-project`, `--allow <server>`), `allow <entry> <server>` (`--off`), `refresh <service>`, `remove <entry>` (`--scope`, `--yes`), `org list`, `org add <entry>`, `org check <entry>`, `org use <entry> <server>`, `org share <entry> <principal>`, `org remove <entry>` |
-| **identity-providers** | `list`, `add <id>`, `update <id>`, `disable <id>`, `enable <id>`, `delete <id>` (`--tenant-id`, `--json` on `list`) |
+| **identity-providers** | `list`, `add <id>`, `update <id>`, `people <id>`, `disable <id>`, `enable <id>`, `delete <id>` (`--tenant-id`, `--json` on `list` and `people`) |
 | **people** | `--admins`, `--approvers`, `--reviewers`, `--tenant-id`, `--json`, `grant`, `revoke`, `remove`, `restore`, `invite`, `invitations`, `resend`, `cancel`, `services` |
 | **privacy** | `notice`, `retention`, `delete-person <id> --reason` (`--tenant-id`, `--project-id`, `--json`) |
 | **providers** | `list`, `summary`, `set`, `remove`, `test`, `policy show\|set\|clear` |

@@ -21,8 +21,9 @@ endpoints, DNS and each device relay's broker port
 internet nor the fabric, a workspace seat DNS and the internet only, an
 MCP server seat DNS, the internet and the Valkey gateway its stream link
 is served through, and nothing else of the platform, and a tenant Valkey
-seat nothing at all, DNS included; IMDS, the agent port and the
-private ranges are denied to all. An MCP server seat's slot and a tenant
+seat nothing at all, DNS included; IMDS, the agent port, the private
+ranges and the shared range `100.64.0.0/10` are denied to all past those
+allows. An MCP server seat's slot and a tenant
 Valkey's are no fabric peers: no seat of their tenant (or any other)
 reaches them. Only the host
 itself connects to its port 6379 on the slot uplink (the start's
@@ -30,6 +31,24 @@ itself connects to its port 6379 on the slot uplink (the start's
 (`MOTET_FC_EGRESS_DNS`, else `/etc/resolv.conf` without loopback, else
 systemd-resolved's upstream list when that file names only the
 `127.0.0.53` stub); the guest writes the same list to its `resolv.conf`.
+**A seat's own host.** Every IPv4 address the host holds is denied past
+the role's allows, so a service on the main host's public address is not
+reached because a seat runs there: the host firewall accepts what arrives
+from a seat's veth. A role's allows come first (the gateway, the embedding
+server, the vault URL, a device relay's broker port, link ports for a
+worker). A role with the internet also reaches its host's ports 80, 443
+and 6395 (`HOST_PUBLIC_PORTS`: the web server and the preview relay a
+workspace dials), which the whole internet reaches. The addresses are read
+when a seat starts and when an agent adopts it; a host whose addresses
+cannot be read starts no seat. On EC2 the public (Elastic IP) address is on
+no interface, and the security group decides what answers there. The slot
+routes no IPv6. The build registry, which asks for no password, is
+published on the host's loopback only
+([hosting-edge.md](./hosting-edge.md)). An operator's own service on a seat
+host, or in the shared range, is reached only when
+`MOTET_FC_EGRESS_ALLOW_<ROLE>` names it
+(`MOTET_MODEL_ENDPOINT_PRIVATE_RANGES` names the worker's).
+
 `MOTET_FC_EGRESS_POLICY` is `enforce`
 on deployed hosts (the deployer's default) and `log` for an agent started
 without it (deny lines in the kernel log, nothing dropped). A workspace

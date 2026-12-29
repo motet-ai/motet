@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-26
 
 Description:
     The workspace seat's link server: what the owning worker's
@@ -72,7 +72,7 @@ Usage:
     asyncio.run(server.listen())
 
     # the owner's process request: a header line, frames for start, run
-    {"type": "process", "action": "start", "name": "web", "argv": ["bash", "-lc", "npm run dev"],
+    {"type": "process", "action": "start", "name": "web", "argv": ["bash", "--norc", "-c", "npm run dev"],
      "cwd": "/scratch/app", "ready_port": 5173, "stdin": false}
     {"type": "process", "action": "read", "name": "web", "wait_seconds": 5}
 
@@ -191,7 +191,9 @@ Notes:
       or ``ready_text`` (at most ``READY_TIMEOUT_MAX_S``), never for the
       process; ``read`` answers output from an ``offset`` or, with none,
       what came since the last read, waiting up to ``wait_seconds`` (at most
-      30) for some; ``write`` sends at most 64 KiB of input and ``close``
+      30) for some, or with ``until_exit`` for the process to end (at most
+      240), and holds no turn another lane waits for while it waits;
+      ``write`` sends at most 64 KiB of input and ``close``
       ends it, never echoed into the ring; ``stop`` sends SIGTERM to the
       group, SIGKILL after ``grace_seconds``. At most ``MAX_PROCESSES``
       run at once (a ninth ``start`` is refused with the cause) and
@@ -202,6 +204,12 @@ Notes:
       request it starts again each one started with ``restart: on_wake``
       (``ProcessTable.recover``). A restore from a memory snapshot keeps
       the table and the processes as they were.
+    - The records folder is the server's: on Firecracker a call sees it
+      read-only (``bwrap_argv``), and ``records_dir`` removes a link or
+      special file found there without following it. No request's frames
+      write it, and every file a request reads or writes is opened by a walk
+      from the scratch root that follows no link (``folder_under``), as is
+      a call's or a start's working directory.
     - ``preview``: ``open`` is refused unless the named managed process
       runs and listens on the port itself (``listening_ports``: the
       ``LISTEN`` sockets in ``/proc/net/tcp{,6}`` held by it, what runs
@@ -219,41 +227,65 @@ Notes:
     - ``quiesce`` saves the records and names the running managed
       processes in the quiesce marker's suffix (``processes=N``): a
       Firecracker host keeps a memory file only for a workspace that has
-      some.
+      some. A process the freeze had to kill is saved as ``running``: the
+      release ended it, so ``recover`` treats it as any other that ran.
     - The serving line names the link's proof (``WORKSPACE_SERVING
       port=7788 proof=tls-psk``) when the server holds a secret. A Docker
       container on the bridge must hold one (``main`` refuses to listen
       without it); a gated container holds none and listens on its socket.
     - A quiesce stops admitting before it drops the proxy's credentials and
       the delivered files, and a request taken just before it checks again
-      after its last wait (``admitting``), so nothing is held or written
-      after the cleanup. ``freeze_below`` and ``thaw`` stop and resume
-      every process below a pid (the Firecracker seat freezes its
-      workspace across a wake; ``on_first_request`` is where it thaws).
-    - The link admits one owner request at a time, so a read and its
-      check-and-write never interleave with another request. A request
-      that arrives while another runs waits its turn (``queue_owners``),
-      hearing ``{"type": "waiting"}`` while it waits.
+      after every wait (``admitting``), so no credential is held, no network
+      entered and no process started after the cleanup. ``freeze_below``
+      and ``thaw`` stop and resume every process below a pid (the
+      Firecracker seat freezes its workspace across a wake;
+      ``on_first_request`` is where it thaws).
+    - A request waits its turn, hearing ``{"type": "waiting"}`` meanwhile
+      (``queue_owners``, ``await_turn``). Commands (``exec``) run one at a
+      time, and so do file, process and preview requests; neither waits for
+      the other, so an agent's reads and writes are answered while another
+      agent's command runs. The header's ``lane`` names one agent's own
+      calls, or one background call: a lane's requests run one at a time. A
+      file or process request waits for the running command only when it
+      would change the access that command runs with, or would start or
+      feed a process while it holds a secret. Credential holds, entering the
+      network, restoring and starting managed processes and the sweep after
+      a command are one at a time (``_setup``, waited for like a turn). A
+      process start keeps it from its credentials' hold until the process
+      runs, so it never starts with another request's. Files are placed one
+      placement at a time, with the unchanged-since-read check inside it.
+    - An exec's ``limit_s`` is what is left of its caller's time limit:
+      a command whose turn comes later is answered ``not_started`` and never
+      runs, and one still running then is stopped
+      (``stopped_at_call_limit``). The answer says how long it waited
+      (``waited_s`` for another's command, ``waited_own_s`` for its lane's).
+    - File work (placing, reading, the scan for written files, collecting
+      outputs) runs on a thread, so it pauses no other request's output or
+      time limit.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import hashlib
 import json
 import os
+import shutil
 import signal
 import ssl
 import stat
 import sys
+import threading
 import time
-from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, AsyncIterator, Callable, Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 try:
     from motet.core.seat import link as _link
     from motet_sdk.link import relay as _relay
     from motet_sdk.process.managed import (
-        INPUT_MAX_BYTES, READ_WAIT_MAX_S, ManagedProcess, OutputRing, open_local, wait_ready,
+        END_WAIT_MAX_S, INPUT_MAX_BYTES, READ_WAIT_MAX_S, ManagedProcess, OutputRing, open_local, wait_ready,
     )
     from motet_sdk.process.runner import OutputBatcher, run_call
     from motet_sdk.process.delivered import (
@@ -263,7 +295,7 @@ except ImportError:  # a Docker workspace container: the files are copied flat
     import _seat_link as _link  # type: ignore[no-redef]
     import _link_relay as _relay  # type: ignore[no-redef]
     from _process_managed import (  # type: ignore[no-redef]
-        INPUT_MAX_BYTES, READ_WAIT_MAX_S, ManagedProcess, OutputRing, open_local, wait_ready,
+        END_WAIT_MAX_S, INPUT_MAX_BYTES, READ_WAIT_MAX_S, ManagedProcess, OutputRing, open_local, wait_ready,
     )
     from _process_runner import OutputBatcher, run_call  # type: ignore[no-redef]
     from _process_delivered import (  # type: ignore[no-redef]
@@ -376,11 +408,74 @@ def resolves_under(path: str, root: Optional[str] = None) -> bool:
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
+def _own_records(real: str, root: str) -> bool:
+    """Whether the resolved path ``real`` is the server's own record folder, or inside it."""
+    records = os.path.join(os.path.realpath(root), PROCESS_DIR)
+    return real == records or real.startswith(records + "/")
+
+
+@contextlib.contextmanager
+def folder_under(folder: str, root: str, *, create: bool = False, writing: bool = False) -> Iterator[int]:
+    """A descriptor of ``folder``, which resolves under ``root``; ``PermissionError`` when it does not.
+
+    Walked one name at a time from the root with no link followed: a folder
+    swapped for a link after it was resolved (by a process running beside
+    the request) fails the walk instead of taking the server out of the
+    root. ``create`` makes the missing folders; ``writing`` also refuses
+    the server's own record folder.
+    """
+    base = os.path.realpath(root)
+    real = os.path.realpath(folder)
+    if real != base and not real.startswith(base + "/"):
+        raise PermissionError(f"{folder} resolves outside {root}")
+    if writing and _own_records(real, root):
+        raise PermissionError(f"{folder} holds the workspace's own records; write somewhere else")
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in [part for part in os.path.relpath(real, base).split("/") if part != "."]:
+            if create:
+                try:
+                    os.mkdir(name, dir_fd=fd)
+                except FileExistsError:
+                    pass  # the open below refuses anything but a folder
+            inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = inner
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def records_dir(root: str) -> str:
+    """The server's record folder under ``root`` (``PROCESS_DIR``): real folders holding plain files only.
+
+    A link, a file or a pipe in the way, left by a command that could write
+    there, is removed (never followed) and the folder made again.
+    """
+    path = root
+    for part in PROCESS_DIR.split("/"):
+        path = os.path.join(path, part)
+        try:
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                os.unlink(path)
+                os.mkdir(path)
+        except FileNotFoundError:
+            os.mkdir(path)
+    with os.scandir(path) as entries:
+        for entry in list(entries):
+            if entry.is_file(follow_symlinks=False):
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)
+    return path
+
+
 def _read_file_under(path: str, root: str) -> Tuple[bytes, int]:
     """A file's bytes and mode, refusing one that resolves outside the root or is itself a symlink."""
-    if not resolves_under(path, root):
-        raise PermissionError(f"{path} resolves outside {root}")
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    with folder_under(os.path.dirname(path), root) as folder:
+        fd = os.open(os.path.basename(path), os.O_RDONLY | _NOFOLLOW, dir_fd=folder)
     try:
         mode = os.fstat(fd).st_mode & 0o777
         with os.fdopen(fd, "rb", closefd=False) as handle:
@@ -448,15 +543,25 @@ def _sha256_of(path: str, root: str) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+# One placement at a time: files are placed on threads (an exec's inputs, a write, a process's), and a frame's
+# ``expect_sha256`` must still hold when it is written.
+_PLACING = threading.Lock()
+
+
 def place_files(cwd: str, files: List[Frame], root: Optional[str] = None, *, keep_mode: bool = False) -> List[str]:
     """Write the frames under ``cwd``; returns the paths written, relative to the scratch root.
 
     Every frame is checked before any is written: a path that would leave
-    the scratch root is refused, and so is a frame whose ``expect_sha256``
-    the file no longer has (``FileChanged``). ``keep_mode`` keeps the mode
+    the scratch root or write the server's own records is refused, and so is
+    a frame whose ``expect_sha256`` the file no longer has
+    (``FileChanged``). ``keep_mode`` keeps the mode
     of a file that is already there; a new file takes the frame's.
     """
-    base = root or SCRATCH_ROOT
+    with _PLACING:
+        return _place(cwd, files, root or SCRATCH_ROOT, keep_mode)
+
+
+def _place(cwd: str, files: List[Frame], base: str, keep_mode: bool) -> List[str]:
     targets: List[Tuple[str, Frame]] = []
     for frame in files:
         path = frame.path
@@ -465,21 +570,23 @@ def place_files(cwd: str, files: List[Frame], root: Optional[str] = None, *, kee
             raise ValueError(f"input path {path!r} is not under {base}")
         if not resolves_under(os.path.dirname(target), base):
             raise ValueError(f"input path {path!r} is not under {base}")  # a linked directory on the way out
+        if _own_records(os.path.realpath(os.path.dirname(target)), base):
+            raise ValueError(f"input path {path!r} is in the workspace's own records; write somewhere else")
         if frame.expect_sha256 and _sha256_of(target, base) != frame.expect_sha256:
             raise FileChanged(f"{os.path.relpath(target, base)} changed since it was read; read it again")
         targets.append((target, frame))
     written: List[str] = []
     for target, frame in targets:
-        if frame.if_absent and os.path.lexists(target):
-            continue
-        mode = frame.mode & 0o777
-        if keep_mode:
+        name = os.path.basename(target)
+        with folder_under(os.path.dirname(target), base, create=True, writing=True) as folder:
             try:
-                mode = os.lstat(target).st_mode & 0o777
+                there: Optional[os.stat_result] = os.stat(name, dir_fd=folder, follow_symlinks=False)
             except FileNotFoundError:
-                pass
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, mode)
+                there = None
+            if frame.if_absent and there is not None:
+                continue
+            mode = (there.st_mode if keep_mode and there is not None else frame.mode) & 0o777
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, mode, dir_fd=folder)
         with os.fdopen(fd, "wb") as handle:  # a symlink at the target itself is refused by the open
             os.fchmod(handle.fileno(), mode)
             handle.write(frame.content)
@@ -506,12 +613,11 @@ def read_line_window(path: str, root: str, *, offset: int, limit: int, max_bytes
     moves on one line. ``next_offset`` is the line to read next, or None at
     the end of the file.
     """
-    if not resolves_under(path, root):
-        raise PermissionError(f"{path} resolves outside {root}")
     start, want, room = max(1, int(offset)), max(1, int(limit)), max(1, int(max_bytes))
     kept: List[bytes] = []
     used, total, full, cut = 0, 0, False, False
-    fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    with folder_under(os.path.dirname(path), root) as folder:
+        fd = os.open(os.path.basename(path), os.O_RDONLY | _NOFOLLOW, dir_fd=folder)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode):
         os.close(fd)
@@ -695,6 +801,12 @@ HOLD_KEY = "hold"
 REFRESH_KEY = "refresh"
 # What a gate passes on in place of a refresh it did not take, with the hold it holds (Docker).
 STALE_KEY = "stale"
+# A gate keeps what a request brings for its proxy until the request's turn (Docker). ``TAKE_KEY`` in the header
+# says so: the workspace answers a line of that type when the turn comes, and the gate then holds them and sends
+# back, on one line, what the workspace may see of them. Until then the header's ``intercepts`` carry only
+# ``ACCESS_KEY``, what they are (``entries_access``) with no value in it.
+TAKE_KEY = "take"
+ACCESS_KEY = "access_key"
 # Where a call's delivered secrets' files are written in a container: Docker's /dev/shm, which is in memory and
 # goes with the container's stop (the container's own files survive a stop and a start).
 DELIVERED_DIR = "/dev/shm/motet-delivered"
@@ -778,6 +890,13 @@ def refresh_taken(intercepts: Any, held: str) -> bool:
     if not (isinstance(intercepts, dict) and intercepts.get(REFRESH_KEY)):
         return True
     return bool(held) and hold_of(intercepts) == held
+
+
+def intercepts_key(authority: str, rows: Sequence[Dict[str, Any]]) -> str:
+    """One set of a person's credentials, by everything a proxy holds of it (values and leaves included), so a
+    request that brings the set already held leaves it as it is."""
+    text = json.dumps([authority, list(rows)], sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def placeholder_env(rows: Sequence[Dict[str, Any]]) -> Dict[str, str]:
@@ -1429,6 +1548,10 @@ class _Managed:
         }
 
 
+def _on_thread(work: Callable[..., Any], *args: Any) -> "asyncio.Future[Any]":
+    return asyncio.get_running_loop().run_in_executor(None, functools.partial(work, *args))
+
+
 class ProcessTable:
     """The workspace's managed processes: the ``process`` request's ``start``, ``list``, ``read``, ``write`` and ``stop``.
 
@@ -1454,6 +1577,12 @@ class ProcessTable:
         self.dir = os.path.join(root, PROCESS_DIR)
         self.entries: Dict[str, _Managed] = {}
         self._loaded = False
+        # Held while a start checks a name, spawns and records it (the server holds it around its own set-up too).
+        self.lock = asyncio.Lock()
+        # How a start places its files: on a thread; the server puts its own here, which a quiesce waits for.
+        self.off_loop: Callable[..., Any] = _on_thread
+        # Whether a quiesce began; the server puts its own here. Nothing is started after one.
+        self.pausing: Callable[[], bool] = lambda: False
 
     def pids(self) -> Set[int]:
         """The running managed processes' pids (each its own session's id)."""
@@ -1461,6 +1590,10 @@ class ProcessTable:
 
     def running(self) -> int:
         return sum(1 for e in self.entries.values() if e.running)
+
+    def running_pids(self) -> Dict[str, int]:
+        """The pid of each running managed process, by name."""
+        return {e.name: e.process.pid for e in self.entries.values() if e.running and e.process is not None}
 
     def running_names(self) -> List[str]:
         return sorted(e.name for e in self.entries.values() if e.running)
@@ -1479,6 +1612,7 @@ class ProcessTable:
             return
         self._loaded = True
         try:
+            records_dir(self.root)  # before any of it is read: a link left there is removed, never followed
             with open(os.path.join(self.dir, PROCESS_STATE_FILE), encoding="utf-8") as handle:
                 saved = json.load(handle).get("processes") or []
         except (OSError, ValueError):
@@ -1511,11 +1645,16 @@ class ProcessTable:
         for entry, (ready, note) in zip([e for e in marked if e.running], await asyncio.gather(*waits)):
             self.log(f"WORKSPACE_PROCESS action=restart name={entry.name} ready={ready} note={note!r}")
 
-    def save(self) -> None:
-        os.makedirs(self.dir, exist_ok=True)
-        path = os.path.join(self.dir, PROCESS_STATE_FILE)
+    def save(self, *, ended_by_release: AbstractSet[str] = frozenset()) -> None:
+        """Write the state file. ``ended_by_release``: names of processes the release itself ended (killed by its
+        freeze), kept as ``running``, which is how ``recover`` knows a process the release ended."""
+        rows = [e.saved() for e in self.entries.values()]
+        for row in rows:
+            if row["name"] in ended_by_release:
+                row.update(state="running", ended_at=0.0, exit_code=None)
+        path = os.path.join(records_dir(self.root), PROCESS_STATE_FILE)
         with open(path + ".tmp", "w", encoding="utf-8") as handle:
-            json.dump({"processes": [e.saved() for e in self.entries.values()]}, handle)
+            json.dump({"processes": rows}, handle)
         os.replace(path + ".tmp", path)
 
     def _ring(self, name: str, start: int = 0) -> OutputRing:
@@ -1523,8 +1662,12 @@ class ProcessTable:
 
     # --- the request ---
 
-    async def handle(self, header: Dict[str, Any], files: List[Frame]) -> Dict[str, Any]:
-        """One ``process`` request; its answer. ``ProcessRefused`` with the cause for one it cannot do."""
+    async def handle(
+        self, header: Dict[str, Any], files: List[Frame], started: Optional[Callable[[], None]] = None,
+        before_wait: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """One ``process`` request; its answer. ``ProcessRefused`` with the cause for one it cannot do.
+        ``started``: ``start``'s. ``before_wait``: ``read``'s."""
         await self.recover()
         action = str(header.get("action") or "")
         if files and action != "start":
@@ -1532,20 +1675,24 @@ class ProcessTable:
         if action == "list":
             return {"type": "result", "processes": [e.describe(self.root) for e in self.entries.values()]}
         if action == "start":
-            return await self.start(header, files)
+            return await self.start(header, files, started)
         entry = self.entries.get(str(header.get("name") or ""))
         if entry is None:
             known = ", ".join(sorted(self.entries)) or "none"
             raise ProcessRefused(f"no managed process is named {header.get('name')!r} (known: {known})")
         if action == "read":
-            return await self.read(entry, header)
+            return await self.read(entry, header, before_wait)
         if action == "write":
             return await self.write(entry, header)
         if action == "stop":
             return await self.stop(entry, header)
         raise ProcessRefused(f"action must be start, list, read, write or stop, not {action!r}")
 
-    async def start(self, header: Dict[str, Any], files: List[Frame]) -> Dict[str, Any]:
+    async def start(
+        self, header: Dict[str, Any], files: List[Frame], started: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """Start the named process and wait for its readiness. A caller that holds ``lock`` already passes
+        ``started``, which releases it: called once the process runs, before the wait."""
         name = str(header.get("name") or "")
         if not _valid_name(name):
             raise ProcessRefused(f"name must be 1 to {PROCESS_NAME_MAX} letters, digits, '_', '.' or '-', "
@@ -1553,6 +1700,21 @@ class ProcessTable:
         argv = [str(a) for a in (header.get("argv") or [])]
         if not argv:
             raise ProcessRefused("empty argv")
+        if started is None:
+            async with self.lock:
+                entry, pid = await self._add(name, argv, header, files)
+        else:
+            entry, pid = await self._add(name, argv, header, files)
+            started()
+        ready, note = await self._ready(entry)
+        self.log(f"WORKSPACE_PROCESS action=start name={name} pid={pid} ready={ready}")
+        answer = {"type": "result", "process": entry.describe(self.root), "ready": ready, "ready_note": note}
+        if not ready and entry.process is not None:
+            answer["output"] = self._output(entry, entry.process.start_offset, START_TAIL_BYTES, latest=True)
+        return answer
+
+    async def _add(self, name: str, argv: List[str], header: Dict[str, Any], files: List[Frame]) -> Tuple[_Managed, int]:
+        """Start the named process and record it as managed; (its record, its pid). Under ``lock``."""
         previous = self.entries.get(name)
         if previous is not None and previous.running:
             raise ProcessRefused(f"{name} is running; stop it first, or start this one under another name")
@@ -1563,8 +1725,11 @@ class ProcessTable:
         cwd = safe_scratch_path(str(header.get("cwd") or self.root), self.root)
         if cwd is None:
             raise ProcessRefused(f"cwd must be under {self.root}")
-        os.makedirs(cwd, exist_ok=True)
-        place_files(cwd, files, self.root)
+        with folder_under(cwd, self.root, create=True):
+            pass
+        await self.off_loop(place_files, cwd, files, self.root)
+        if self.pausing():
+            raise ProcessRefused("the workspace is pausing; try again")
         restart = str(header.get("restart") or "no")
         if restart not in (RESTART_ON_WAKE, "no"):
             raise ProcessRefused(f"restart must be {RESTART_ON_WAKE!r} or 'no', not {restart!r}")
@@ -1581,18 +1746,17 @@ class ProcessTable:
         self.entries[name] = entry
         self._prune()
         self.save()
-        ready, note = await self._ready(entry)
-        self.log(f"WORKSPACE_PROCESS action=start name={name} pid={pid} ready={ready}")
-        answer = {"type": "result", "process": entry.describe(self.root), "ready": ready, "ready_note": note}
-        if not ready and entry.process is not None:
-            answer["output"] = self._output(entry, entry.process.start_offset, START_TAIL_BYTES, latest=True)
-        return answer
+        return entry, pid
 
     async def _spawn(self, entry: _Managed) -> int:
         """Start the record's process as its spec says; its pid. ``ProcessRefused`` when it cannot start."""
         spec = entry.spec
-        os.makedirs(self.dir, exist_ok=True)
-        os.makedirs(spec["cwd"], exist_ok=True)
+        try:
+            records_dir(self.root)  # the launcher mounts it
+            with folder_under(spec["cwd"], self.root, create=True):
+                pass
+        except OSError as exc:
+            raise ProcessRefused(f"cannot start {entry.name}: {exc}") from exc
         try:
             net = await self.networks.enter(spec.get("network"))
         except NetworkRefused as exc:
@@ -1626,13 +1790,28 @@ class ProcessTable:
         text, first, following, skipped = entry.ring.read(offset, max_bytes, latest=latest)
         return {"text": text, "offset": first, "next_offset": following, "skipped": skipped}
 
-    async def read(self, entry: _Managed, header: Dict[str, Any]) -> Dict[str, Any]:
-        """Output from ``offset``, or (none named) what came since the last read, the newest when more came; ``wait_seconds`` for some."""
+    async def read(
+        self, entry: _Managed, header: Dict[str, Any], before_wait: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """Output from ``offset``, or (none named) what came since the last read, the newest when more came.
+
+        ``wait_seconds`` waits for some first (at most ``READ_WAIT_MAX_S``),
+        or with ``until_exit`` for the process to end (at most
+        ``END_WAIT_MAX_S``). ``before_wait`` is called before either wait: a
+        caller that holds a turn other requests wait for gives it up there,
+        and nothing after the wait needs it (no await follows).
+        """
         named = header.get("offset")
         offset = int(named) if named is not None else entry.read_mark
-        wait = _bounded(header, "wait_seconds", 0.0, READ_WAIT_MAX_S)
-        if wait and entry.process is not None:
-            await entry.process.wait_output(offset, wait)
+        to_end = bool(header.get("until_exit"))
+        wait = _bounded(header, "wait_seconds", 0.0, END_WAIT_MAX_S if to_end else READ_WAIT_MAX_S)
+        if wait and entry.process is not None and entry.process.running:
+            if before_wait is not None:
+                before_wait()
+            if to_end:
+                await entry.process.wait_ended(wait)
+            else:
+                await entry.process.wait_output(offset, wait)
         size = int(_bounded(header, "max_bytes", READ_BYTES, READ_BYTES_MAX)) or READ_BYTES
         output = self._output(entry, offset, size, latest=named is None)
         entry.read_mark = max(entry.read_mark, output["next_offset"])
@@ -1923,7 +2102,7 @@ class PreviewTable:
                 self.entries[str(row["id"])] = row
 
     def save(self) -> None:
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        records_dir(self.root)
         with open(self.path + ".tmp", "w", encoding="utf-8") as handle:
             json.dump({"previews": list(self.entries.values())}, handle)
         os.replace(self.path + ".tmp", self.path)
@@ -2026,8 +2205,59 @@ class PreviewTable:
 
 # --- the link server ---
 
+# What a request's header says about its turn: the lane its caller is in (one agent's own calls, or one call it
+# runs in the background; a request with none is a lane of its own), and for an exec the seconds left of the
+# time limit of the call that sends it.
+LANE_KEY = "lane"
+LIMIT_KEY = "limit_s"
+
+
+def entries_access(rows: Any) -> str:
+    """A person's credentials by what they allow: each one's name, entry, access level, proxy part and whether it has
+    a value, never the value. "" for none."""
+    kept = sorted(
+        json.dumps({"name": row.get("name"), "entry": row.get("entry"), "access": row.get("access"),
+                    "value": bool(row.get("value")), "part": row.get("part"), "env": row.get("env")},
+                   sort_keys=True, default=str)
+        for row in (rows if isinstance(rows, list) else []) if isinstance(row, dict))
+    return hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest() if kept else ""
+
+
+def request_access(header: Mapping[str, Any]) -> Dict[str, Any]:
+    """What a request would put in force, only the parts it brings: the network policy, the skill's credentialed
+    upstreams by name and the person's entries with their access levels.
+
+    Values are left out, so newer values of the same access compare equal;
+    that an entry has no value does not (its hosts answer 403). A refresh
+    brings nothing: it renews what is held and nothing else.
+    """
+    access: Dict[str, Any] = {}
+    upstreams = header.get(UPSTREAMS_KEY)
+    if isinstance(upstreams, list):
+        access["upstreams"] = tuple(sorted(str(row.get("name")) for row in upstreams if isinstance(row, dict)))
+    intercepts = header.get(INTERCEPTS_KEY)
+    if isinstance(intercepts, dict) and not intercepts.get(REFRESH_KEY):
+        # A gate names what they are and keeps them until the turn.
+        access["entries"] = str(intercepts.get(ACCESS_KEY) or "") or entries_access(intercepts.get("credentials"))
+    policy = header.get("network")
+    if isinstance(policy, dict):
+        access["network"] = (str(policy.get("mode")), tuple(sorted(str(h) for h in policy.get("hosts") or [])))
+    return access
+
+
+def _no_access() -> Dict[str, Any]:
+    """What is in force before any request brought anything."""
+    return {"upstreams": (), "entries": "", "network": ("open", ())}
+
+
+def _not_started(waited: Mapping[str, float]) -> Dict[str, Any]:
+    return {"type": "error", "not_started": True, **waited, "message": (
+        "not started: this call's time limit ended before the command's turn in this workspace, so it has not run")}
+
+
 class WorkspaceLinkServer(_link.LinkServer):
-    """The workspace seat's link server: one request per connection, the next owner queued until it ends."""
+    """The workspace seat's link server: one request per connection; commands take turns, and file and process
+    requests take theirs beside them."""
 
     refusal_label = "WORKSPACE_LINK_REFUSED"
     queue_owners = True
@@ -2065,6 +2295,21 @@ class WorkspaceLinkServer(_link.LinkServer):
         self.delivered = delivered_files or DeliveredFiles(DELIVERED_DIR)
         # The group of the call running with delivered secrets, which a quiesce kills before it removes their files.
         self.delivered_call: Optional[int] = None
+        # The turns, always taken in this order: the request's lane, then commands (one runs at a time), or
+        # commands (only a request that must follow the running one) and then file and process requests. A
+        # command takes no file turn.
+        self._lanes: Dict[str, Tuple[asyncio.Lock, int]] = {}
+        self._commands = asyncio.Lock()
+        self._requests = asyncio.Lock()
+        # Held around what one request does to the whole workspace: holding credentials, entering the network,
+        # restoring and starting managed processes, and the sweep after a command.
+        self._setup = self.processes.lock
+        self._access = _no_access()
+        self._secret_command = False
+        # File work running on a thread, which a quiesce lets finish.
+        self._file_work: Set["asyncio.Future[Any]"] = set()
+        self.processes.off_loop = self._off_loop
+        self.processes.pausing = lambda: self.paused
 
     def managed_pids(self) -> AbstractSet[int]:
         """The managed processes, which a sweep leaves running with everything in their sessions."""
@@ -2102,25 +2347,32 @@ class WorkspaceLinkServer(_link.LinkServer):
         Admission stops first (``stop_admitting``), so no request is taken
         after the proxy's credentials and the delivered files are dropped.
         Their records are saved first, so a workspace that comes back without
-        its memory reads what ran. A Firecracker host keeps a memory file of
-        a workspace whose marker names any.
+        its memory reads what ran; one the freeze had to kill was ended by
+        the release and is saved so. A Firecracker host keeps a memory file
+        of a workspace whose marker names any.
         """
         self.stop_admitting()
         await self.previews.hang_up_all()
         await self.networks.close()
+        self._access = _no_access()
         self.drop_delivered()
         suffix = await super().quiesce()
-        await self.before_snapshot()  # the count below is what the snapshot holds
+        if self._file_work:
+            await asyncio.wait(set(self._file_work))  # a write half done is finished before the disks are synced
+        ran = self.processes.running_pids()
+        killed = set(await self.before_snapshot())  # the count below is what the snapshot holds
         running = self.processes.running()
         if self.processes.entries:
-            self.processes.save()
+            self.processes.save(ended_by_release={name for name, pid in ran.items() if pid in killed})
         return f"processes={running}" if running else suffix
 
     def on_call_started(self, pid: int) -> None:
         """Called when an exec's process has started (a Firecracker seat checks a first call's descriptors)."""
 
-    async def before_snapshot(self) -> None:
-        """The last step of a quiesce before the marker's count (a Firecracker seat freezes its processes here)."""
+    async def before_snapshot(self) -> List[int]:
+        """The last step of a quiesce before the marker's count (a Firecracker seat freezes its processes here); the
+        pids it had to kill."""
+        return []
 
     def on_first_request(self) -> None:
         """Called for every request this life holds the link for, before anything of it runs or is refused (a
@@ -2142,17 +2394,23 @@ class WorkspaceLinkServer(_link.LinkServer):
     async def dispatch(
         self, kind: Any, header: Dict[str, Any], reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        """The input frames up to ``run``, the request, the answer line, and the output frames up to ``done``."""
+        """The input frames up to ``run``, the request's turn, the request, the answer line, and the output frames
+        up to ``done``."""
+        left = header.pop(LIMIT_KEY, None)
+        until = asyncio.get_running_loop().time() + float(left) if isinstance(left, (int, float)) else None
         try:
             files = await read_frames(reader)
         except (ValueError, asyncio.IncompleteReadError) as exc:
             await _link.answer(writer, {"type": "error", "message": f"bad frames: {exc}"})
             return
+        lane = str(header.pop(LANE_KEY, "") or "")
         # A skill's secrets for this call itself: off the header before anything, and for an exec only.
         raw_delivered = header.pop(DELIVERED_KEY, None)
-        if not await self.take_turn(writer):
+        if not self.admitting:
             return
-        self.on_first_request()  # a proven request with the turn: refused below or not, the host cleared the wake
+        # A proven request: refused below or not, the host cleared the wake. Before any wait, since what a
+        # request waits for may be a command the last quiesce froze.
+        self.on_first_request()
         try:
             delivered = parse_delivered(raw_delivered)
         except DeliveryRefused as exc:
@@ -2163,46 +2421,210 @@ class WorkspaceLinkServer(_link.LinkServer):
                 f"a delivered secret is given to one exec only; a {kind} request carries none (a managed "
                 "process outlives the call and may be in a snapshot)")})
             return
-        try:
-            if not self.networks.hold(header.pop(UPSTREAMS_KEY, None), header.pop(INTERCEPTS_KEY, None)):
-                print(f"WORKSPACE_REFRESH_NOT_TAKEN held={self.networks.held_id[:8]}", flush=True)
-        except NetworkRefused as exc:
-            await _link.answer(writer, {"type": "error", "message": str(exc)})
+        async with self._lane(writer, lane, until) as (own, waited_own):
+            if own != "held":
+                if own == "late" and kind == "exec":
+                    answer = _not_started({"waited_own_s": waited_own, "waited_s": 0.0})
+                    self._log_command(lane, answer)
+                    await _link.answer(writer, answer)
+                return
+            answered = await self._in_turn(kind, header, files, reader, writer, delivered, until, waited_own)
+        if answered is None:
             return
-        await self.processes.recover()  # a restarted workspace starts its marked processes before any request
-        if not self.admitting:
-            # A quiesce began meanwhile: it dropped the proxy's credentials and the delivered files; nothing runs now.
-            self.log(f"{self.refusal_label}{self.refusal_context()} mode=quiesced kind={kind}")
-            try:
-                await _link.answer(writer, {"type": "error", "message": "the workspace is pausing; try again"})
-            except (ConnectionError, OSError):
-                pass  # the quiesce closed the link: the owner sees it end
-            return
-        self.previews.resume()
+        answer, outputs = answered
         if kind == "exec":
-            answer, outputs = await self.exec(header, files, writer, delivered=delivered)
-        elif kind == "read":
-            answer, outputs = self.read(header, files)
-        elif kind == "write":
-            answer, outputs = self.write(files)
-        elif kind == "process":
-            answer, outputs = await self.process(header, files), []
-        elif kind == "preview":
-            answer, outputs = await self.preview(header), []
-        else:
-            answer, outputs = {"type": "error", "message": f"cannot {kind!r}"}, []
-        if answer.get("type") == "result":
-            usage = self.usage()
-            if usage is not None:
-                answer["scratch"] = usage
-            answer["running"] = self.processes.running_names()
-            if self.networks.held_id:
-                answer[HOLD_KEY] = self.networks.held_id
+            self._log_command(lane, answer)
         await _link.answer(writer, answer)
         if answer.get("type") == "result":
             await write_frames(writer, outputs)
         if self.disk is not None and kind in ("exec", "write"):
             self.disk.refresh()
+
+    async def _in_turn(
+        self, kind: Any, header: Dict[str, Any], files: List[Frame], reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter, delivered: Sequence[Any], until: Optional[float], waited_own: float,
+    ) -> Optional[Tuple[Dict[str, Any], List[Tuple[str, bytes, int]]]]:
+        """Take the request's turn, hold what it brings and run it; None when its owner went or the seat paused.
+
+        A command waits for the command before it. A file or process request
+        waits for the other file and process requests, and for a running
+        command only when ``_must_follow`` says so. A process ``read`` gives
+        its turn up before it waits for output or for the process's end
+        (``let_go``), so only its own lane waits for that. Every wait is
+        ``await_turn``'s, the one for ``_setup`` too: a workspace that
+        restarted may start its processes again under it for minutes.
+        """
+        loop = asyncio.get_running_loop()
+        command = kind == "exec"
+        starts = kind == "process" and header.get("action") == "start"
+        follow = False
+        waited: Dict[str, float] = {"waited_own_s": waited_own, "waited_s": 0.0}
+        held: List[asyncio.Lock] = []
+
+        def set_up() -> None:
+            if self._setup in held:
+                held.remove(self._setup)
+                self._setup.release()
+
+        def let_go() -> None:
+            # A read's wait for output, or for its process to end, holds no turn another request waits for.
+            while held:
+                held.pop().release()
+
+        try:
+            while True:
+                if command or follow:
+                    began = loop.time()
+                    turn = await self.await_turn(writer, self._commands, until=until if command else None)
+                    waited["waited_s"] = round(waited["waited_s"] + loop.time() - began, 3)
+                    if turn != "held":
+                        return (_not_started(waited), []) if turn == "late" else None
+                    held.append(self._commands)
+                if not command:
+                    if await self.await_turn(writer, self._requests) != "held":
+                        return None
+                    held.append(self._requests)
+                turn = await self.await_turn(writer, self._setup, until=until if command else None)
+                if turn != "held":
+                    return (_not_started(waited), []) if turn == "late" else None
+                held.append(self._setup)
+                access = request_access(header)
+                if command or follow or not self._must_follow(kind, header, access):
+                    break
+                follow = True
+                while held:
+                    held.pop().release()
+            if header.pop(TAKE_KEY, None):
+                taken = await self._from_gate(reader, writer)
+                if taken is None or not self.admitting:
+                    return None
+                header.update(taken)
+            # Nothing waits between the last look at ``admitting`` and this: a quiesce drops what is held here.
+            try:
+                if not self.networks.hold(header.pop(UPSTREAMS_KEY, None), header.pop(INTERCEPTS_KEY, None)):
+                    print(f"WORKSPACE_REFRESH_NOT_TAKEN held={self.networks.held_id[:8]}", flush=True)
+            except NetworkRefused as exc:
+                self._access = _no_access()
+                return {"type": "error", "message": str(exc)}, []
+            self._access.update(access)
+            await self.processes.recover()  # a restarted workspace starts its marked processes before any request
+            if not starts:
+                set_up()  # a start keeps it until its process runs, so with what it brought and nobody else's
+            self.running(writer)
+            if not self.admitting:
+                # A quiesce began meanwhile: it dropped the proxy's credentials and the delivered files; nothing
+                # runs now.
+                self.log(f"{self.refusal_label}{self.refusal_context()} mode=quiesced kind={kind}")
+                try:
+                    await _link.answer(writer, {"type": "error", "message": "the workspace is pausing; try again"})
+                except (ConnectionError, OSError):
+                    pass  # the quiesce closed the link: the owner sees it end
+                return None
+            self.previews.resume()
+            outputs: List[Tuple[str, bytes, int]] = []
+            if kind == "exec":
+                self._secret_command = bool(delivered)
+                try:
+                    answer, outputs = await self.exec(header, files, writer, delivered=delivered, until=until)
+                finally:
+                    self._secret_command = False
+                if answer.get("type") == "result" or answer.get("not_started"):
+                    answer.update(waited)
+            elif kind == "read":
+                answer, outputs = await self._off_loop(self.read, header, files)
+            elif kind == "write":
+                answer, outputs = await self._off_loop(self.write, files)
+            elif kind == "process":
+                answer = await self.process(header, files, set_up if starts else None, let_go)
+            elif kind == "preview":
+                answer = await self.preview(header)
+            else:
+                answer = {"type": "error", "message": f"cannot {kind!r}"}
+            if answer.get("type") == "result":
+                usage = self.usage()
+                if usage is not None:
+                    answer["scratch"] = usage
+                answer["running"] = self.processes.running_names()
+                if self.networks.held_id:
+                    answer[HOLD_KEY] = self.networks.held_id
+            return answer, outputs
+        finally:
+            while held:
+                held.pop().release()
+
+    async def _from_gate(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> Optional[Dict[str, Any]]:
+        """It is this request's turn: have the gate hold what it brought, and take what this side may see of it
+        (``TAKE_KEY``); None when the gate or the owner went."""
+        try:
+            await _link.answer(writer, {"type": TAKE_KEY})
+            line = await reader.readline()
+            row = json.loads(line) if line else None
+        except (ConnectionError, OSError, ValueError) as exc:
+            self.log(f"WORKSPACE_GATE_TAKE_FAILED error={type(exc).__name__}")
+            return None
+        if not isinstance(row, dict):
+            return None
+        return {key: row[key] for key in (UPSTREAMS_KEY, INTERCEPTS_KEY) if key in row}
+
+    def _log_command(self, lane: str, answer: Mapping[str, Any]) -> None:
+        """One line per command for the seat's log: how long it waited for another lane's command (``waited_s``) and
+        for its own lane's, and how long it ran."""
+        outcome = ("not_started" if answer.get("not_started") else "refused" if answer.get("type") != "result"
+                   else "timed_out" if answer.get("timed_out") else "ran")
+        tag = hashlib.sha256(lane.encode("utf-8")).hexdigest()[:8] if lane else "none"
+        self.log(f"WORKSPACE_COMMAND lane={tag} outcome={outcome} waited_s={float(answer.get('waited_s') or 0):.3f} "
+                 f"waited_own_s={float(answer.get('waited_own_s') or 0):.3f} "
+                 f"ran_s={float(answer.get('duration_s') or 0):.3f}")
+
+    # --- turns ---
+
+    @contextlib.asynccontextmanager
+    async def _lane(
+        self, writer: asyncio.StreamWriter, lane: str, until: Optional[float],
+    ) -> AsyncIterator[Tuple[str, float]]:
+        """This request's turn among its lane's (``await_turn``'s word for it) and the seconds it waited; one with no
+        lane waits for none."""
+        if not lane:
+            yield "held", 0.0
+            return
+        lock, users = self._lanes.get(lane) or (asyncio.Lock(), 0)
+        self._lanes[lane] = (lock, users + 1)
+        turn = "gone"
+        try:
+            began = asyncio.get_running_loop().time()
+            turn = await self.await_turn(writer, lock, until=until)
+            yield turn, round(asyncio.get_running_loop().time() - began, 3)
+        finally:
+            if turn == "held":
+                lock.release()
+            users = self._lanes[lane][1] - 1
+            if users:
+                self._lanes[lane] = (lock, users)
+            else:
+                del self._lanes[lane]
+
+    def _must_follow(self, kind: Any, header: Mapping[str, Any], access: Mapping[str, Any]) -> bool:
+        """Whether a file or process request waits for the running command.
+
+        It does when it would change what that command runs with (its
+        network policy, skill credentials or the person's entries and levels),
+        and when it would start or feed a process beside a command that was
+        given a secret. Newer values of the same access wait for nothing.
+        """
+        if not self._commands.locked():
+            return False
+        if self._secret_command and kind == "process" and header.get("action") in ("start", "write"):
+            return True
+        return any(self._access.get(part) != value for part, value in access.items())
+
+    async def _off_loop(self, work: Callable[..., Any], *args: Any) -> Any:
+        """File work on a thread, so it pauses no other request's output or time limit."""
+        running = _on_thread(work, *args)
+        self._file_work.add(running)
+        running.add_done_callback(self._file_work.discard)
+        return await running
 
     # --- read and write ---
 
@@ -2270,12 +2692,16 @@ class WorkspaceLinkServer(_link.LinkServer):
 
     # --- managed processes ---
 
-    async def process(self, header: Dict[str, Any], files: List[Frame]) -> Dict[str, Any]:
-        """One ``process`` request (``action``: start, list, read, write, stop, status); a refusal is an error with its cause."""
+    async def process(
+        self, header: Dict[str, Any], files: List[Frame], started: Optional[Callable[[], None]] = None,
+        before_wait: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """One ``process`` request (``action``: start, list, read, write, stop, status); a refusal is an error with
+        its cause. ``started``: ``ProcessTable.start``'s; ``before_wait``: ``ProcessTable.read``'s."""
         try:
             if header.get("action") == "status":
                 return await self.status(files)
-            return await self.processes.handle(header, files)
+            return await self.processes.handle(header, files, started, before_wait)
         except (ProcessRefused, ValueError, OSError) as exc:
             return {"type": "error", "message": str(exc)}
 
@@ -2309,22 +2735,24 @@ class WorkspaceLinkServer(_link.LinkServer):
 
     async def exec(
         self, header: Dict[str, Any], files: List[Frame], writer: Optional[asyncio.StreamWriter] = None,
-        delivered: Sequence[Any] = (),
+        delivered: Sequence[Any] = (), until: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], List[Tuple[str, bytes, int]]]:
         """Run one argv; ``delivered`` (``parse_delivered``'s rows) are given to this call alone and taken back
-        when it ends."""
+        when it ends. ``until`` (the loop's clock) is when the calling command's time limit ends: nothing starts
+        after it, and what still runs then is stopped."""
         try:
             given = self.delivered.give(delivered) if delivered else Given({}, (), "")
         except DeliveryRefused as exc:
             return {"type": "error", "message": str(exc)}, []
         try:
-            return await self._exec(header, files, writer, given)
+            return await self._exec(header, files, writer, given, until)
         finally:
             self.delivered_call = None
             self.delivered.take_back(given)
 
     async def _exec(
         self, header: Dict[str, Any], files: List[Frame], writer: Optional[asyncio.StreamWriter], given: Given,
+        until: Optional[float] = None,
     ) -> Tuple[Dict[str, Any], List[Tuple[str, bytes, int]]]:
         cwd = safe_scratch_path(str(header.get("cwd") or self.root), self.root)
         if cwd is None:
@@ -2332,18 +2760,34 @@ class WorkspaceLinkServer(_link.LinkServer):
         argv = [str(a) for a in (header.get("argv") or [])]
         if not argv:
             return {"type": "error", "message": "empty argv"}, []
-        os.makedirs(cwd, exist_ok=True)
         try:
-            placed = place_files(cwd, files, self.root)
+            records_dir(self.root)  # the launcher mounts it
+            with folder_under(cwd, self.root, create=True):
+                pass
+            placed = await self._off_loop(place_files, cwd, files, self.root)
         except (ValueError, OSError) as exc:
             return {"type": "error", "message": str(exc)}, []
         since_ns = time.time_ns() - WRITTEN_CLOCK_SLACK_NS
         timeout = float(header.get("timeout") or 300)
         cap = int(header.get("max_output_bytes") or DEFAULT_OUTPUT_CAP)
+        turn = await self.await_turn(writer, self._setup, until=until)
+        if turn == "late":
+            return _not_started({}), []
+        if turn == "gone":
+            return {"type": "error", "message": "the workspace is pausing; try again"}, []
         try:
             net = await self.networks.enter(header.get("network"))
         except NetworkRefused as exc:
             return {"type": "error", "message": str(exc)}, []
+        finally:
+            self._setup.release()
+        stops_with_call = False
+        if until is not None:
+            left = until - asyncio.get_running_loop().time()
+            if left <= 0:
+                return _not_started({}), []
+            if left < timeout:
+                timeout, stops_with_call = left, True
         refusals = self.networks.mark()
         streamed = (OutputBatcher(lambda piece: _link.answer(writer, {"type": "output", **piece}))
                     if header.get("stream_output") and writer is not None else None)
@@ -2387,8 +2831,10 @@ class WorkspaceLinkServer(_link.LinkServer):
                 await streamed.close()
             disk_killed = await _settle(watch)
             if self.sweep:
-                # Before a delivered secret's file is removed: nothing the call left runs on with its value.
-                leftovers_killed = await kill_leftovers(self.managed_pids())
+                # Before a delivered secret's file is removed: nothing the call left runs on with its value. Held
+                # with the set-up, so a process another request is starting is managed before this looks.
+                async with self._setup:
+                    leftovers_killed = await kill_leftovers(self.managed_pids())
         duration = round(time.monotonic() - t0, 3)
         refused = self.networks.refused_since(refusals)
         rejected = self.networks.rejected_since(refusals)
@@ -2400,6 +2846,8 @@ class WorkspaceLinkServer(_link.LinkServer):
             "stdout": ran.stdout.decode("utf-8", errors="replace"), "stderr": ran.stderr.decode("utf-8", errors="replace"),
             "stdout_truncated": ran.totals[0] > cap, "stderr_truncated": ran.totals[1] > cap, "duration_s": duration,
         }
+        if ran.timed_out and stops_with_call:
+            answer["stopped_at_call_limit"] = True
         if refused:
             answer["network_refused"] = refused
         if rejected:
@@ -2409,8 +2857,10 @@ class WorkspaceLinkServer(_link.LinkServer):
             answer["killed"] = killed
             self.log(f"WORKSPACE_EXEC_KILLED for={killed['for']}")
         if header.get("list_written") and not ran.timed_out:
-            answer["written"], answer["written_truncated"] = written_since(since_ns, self.root, skip=placed)
-        outputs = collect_outputs(str(header.get("output_dir") or ""), self.root) if header.get("output_dir") else []
+            answer["written"], answer["written_truncated"] = await self._off_loop(
+                functools.partial(written_since, since_ns, self.root, skip=placed))
+        outputs = (await self._off_loop(collect_outputs, str(header.get("output_dir")), self.root)
+                   if header.get("output_dir") else [])
         if getattr(outputs, "truncated", False):
             answer["outputs_truncated"] = True
         return answer, outputs

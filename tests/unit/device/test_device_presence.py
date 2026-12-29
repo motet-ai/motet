@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-27
+Last Modified: 2026-12-28
 
 Description:
     A person with no connected device sees no device tool; a connected
@@ -91,12 +91,41 @@ def test_tool_lists_tools_search_and_tool_call_ask_the_same_record(monkeypatch: 
     assert presence.drop_unoffered_for(motet, ["core.device_shell", "core.device_file_read"]) == ["core.device_file_read"]
 
 
+def test_a_search_keeps_one_note_in_place_of_the_device_tools_it_takes_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    from motet.core.mcp import user_tool_views
+
+    motet = SimpleNamespace(tenant_id="acme", principal_id="alice")
+    found = [{"name": "core.http_get", "schema": {}},
+             {"name": "core.device_clipboard_read", "type": "tool", "similarity_score": 0.8, "description": "d", "schema": {}},
+             {"name": "core.device_clipboard_write", "schema": {}},
+             {"name": "core.device_file_read", "schema": {}}]
+    # No device connected: the first device tool keeps its place as a note that says how to connect one.
+    noted = user_tool_views.drop_tools_not_offered_to_user(found, motet, note_device=True)
+    assert noted == [found[0], {"name": "core.device_clipboard_read", "type": "tool", "similarity_score": 0.8,
+                                "unavailable": True, "note": presence.NOT_CONNECTED_NOTE}]
+    assert "motet device connect" in presence.NOT_CONNECTED_NOTE and "motet device configure" in presence.NOT_SHARED_NOTE
+    # A connected device that shares files only: the file tool is whole, the clipboard is noted as not shared.
+    presence.mark_online([ALICE_LAPTOP], True)
+    presence.write_described("acme", "dev_laptop", ["device_file_read"])
+    noted = presence.note_unoffered(found, tenant_id="acme", principal_id="alice")
+    assert [i["name"] for i in noted] == ["core.http_get", "core.device_clipboard_read", "core.device_file_read"]
+    assert noted[1]["note"] == presence.NOT_SHARED_NOTE and "motet device configure" in noted[1]["note"]
+    assert noted[2] == found[3]
+    # Results with no device tool, and a device that offers them all, pass as they are.
+    assert presence.note_unoffered(found[:1], tenant_id="acme", principal_id="alice") == found[:1]
+    presence.write_described("acme", "dev_laptop", ["device_file_read", "device_clipboard_read", "device_clipboard_write"])
+    assert presence.note_unoffered(found, tenant_id="acme", principal_id="alice") == found
+
+
 def test_an_unreadable_record_shows_no_device_tool(monkeypatch: pytest.MonkeyPatch) -> None:
     def broken() -> Any:
         raise ConnectionError("valkey down")
 
     monkeypatch.setattr(presence, "_client", broken)
     assert presence.drop_unoffered(["core.device_shell", "core.web_search"], tenant_id="acme", principal_id="alice") == ["core.web_search"]
+    # A search notes nothing either: it cannot tell "not connected" from "unread".
+    assert presence.note_unoffered([{"name": "core.device_shell"}, {"name": "core.web_search"}],
+                                   tenant_id="acme", principal_id="alice") == [{"name": "core.web_search"}]
 
 
 def test_an_organizations_online_devices_are_listed_by_person() -> None:

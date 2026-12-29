@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-28
 
 Description:
     ``motet device``: ``register`` makes the key pair on the machine,
@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import stat
 from pathlib import Path
 from typing import Any, Dict, List
@@ -78,7 +79,51 @@ def api(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> List[Dict[str, Any]]
         return _Response(None)
 
     monkeypatch.setattr(cli, "api_request", request)
+    monkeypatch.setattr(cli.service, "supported", lambda: False)  # no test touches the real service manager
     return calls
+
+
+class _Runtime:
+    """A stand-in for the background runtime: ``_start`` gives it a pid (this process's) and a link state."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, state: str = dh.LINK_CONNECTED, error: Any = None) -> None:
+        self.state, self.error = state, error
+        self.starts: List[bool] = []
+        self.restarts = 0
+        self.login_item = False
+        self.pid = os.getpid()
+        monkeypatch.setattr(cli, "LINK_WAIT_SECONDS", 0.0)
+        monkeypatch.setattr(cli, "STOP_WAIT_SECONDS", 0.0)
+        monkeypatch.setattr(cli, "_runtime_argv", lambda profile: ["python", "-m", cli.RUNTIME_MODULE])
+        monkeypatch.setattr(cli, "_start", self._start)
+        monkeypatch.setattr(cli.os, "kill", lambda pid, sig: None)
+        monkeypatch.setattr(cli.service, "installed", lambda profile: self.login_item)
+        monkeypatch.setattr(cli.service, "remove", self._remove)
+        monkeypatch.setattr(cli.service, "restart", self._restart)
+        monkeypatch.setattr(cli.service, "service_path", lambda profile: Path("/login-items") / profile)
+
+    def _up(self, profile: str) -> None:
+        home = dh.device_home(profile)
+        (home / dh.PID_FILE).write_text(str(self.pid))
+        dh.save_link_state(home, self.state, error=self.error)
+
+    def _start(self, profile: str, *, at_login: bool) -> int:
+        self.starts.append(at_login)
+        self.login_item = self.login_item or at_login
+        self._up(profile)
+        return self.pid
+
+    def _restart(self, profile: str) -> None:
+        self.restarts += 1
+        (dh.device_home(profile) / dh.PID_FILE).unlink(missing_ok=True)
+        self.pid = os.getppid()  # a new process
+        self._up(profile)
+        record = json.loads((dh.device_home(profile) / dh.LINK_FILE).read_text())
+        (dh.device_home(profile) / dh.LINK_FILE).write_text(json.dumps({**record, "pid": self.pid}))
+
+    def _remove(self, profile: str) -> bool:
+        had, self.login_item = self.login_item, False
+        return had
 
 
 def _run(*args: str) -> Any:
@@ -238,3 +283,204 @@ def test_start_needs_the_device_runtime_and_a_registration(api: List[Dict[str, A
     monkeypatch.setattr(cli.importlib.util, "find_spec", lambda name: None if name == cli.RUNTIME_MODULE else real(name))
     missing = CliRunner().invoke(cli.device_group, ["start"])
     assert missing.exit_code != 0 and "pip install motet-device" in missing.output
+
+
+def test_start_and_status_say_whether_the_device_is_connected(api: List[Dict[str, Any]],
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    """A running device that cannot connect is not reported as fine: start and status carry the runtime's error."""
+    _run("register", "--name", "laptop")
+    runtime = _Runtime(monkeypatch, dh.LINK_FAILED, "certificate verify failed")
+    started = _run("start")
+    assert started.exit_code == 0, started.output
+    assert "not connected: certificate verify failed. It keeps trying" in started.output
+    assert "not connected: certificate verify failed" in _run("status").output
+    out = json.loads(_run("status", "--json").output)
+    assert out["running"] is True and out["at_login"] is False
+    assert (out["link"]["state"], out["link"]["error"]) == ("failed", "certificate verify failed")
+    runtime.state, runtime.error = dh.LINK_LINKED, None
+    runtime._up("default")
+    assert "connected; your agents can use it" in _run("status").output
+    # A link file left by an earlier run says nothing about this one.
+    home = dh.device_home("default")
+    # Not pid 1: pytest itself is process 1 in the Docker test runner.
+    earlier = os.getpid() + 1
+    (home / dh.LINK_FILE).write_text(json.dumps({"state": "linked", "error": None, "pid": earlier, "since": ""}))
+    assert json.loads(_run("status", "--json").output)["link"] is None
+    assert "connecting" in _run("status").output
+
+
+def test_configure_restarts_a_running_device_unless_told_not_to(api: List[Dict[str, Any]],
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    _run("register")
+    assert "Restart" not in _run("configure", "--clipboard").output  # not running: nothing to restart
+    runtime = _Runtime(monkeypatch)
+    _run("start")
+    result = _run("configure", "--no-clipboard")
+    assert "Restarted to apply it" in result.output and "connected" in result.output
+    assert runtime.starts == [False, False]
+    held = _run("configure", "--clipboard", "--no-restart")
+    assert "Restart to apply: motet device stop && motet device start" in held.output
+    assert runtime.starts == [False, False]
+    # A device its login item runs is restarted through the login item, and keeps it.
+    runtime.login_item = True
+    assert "Restarted to apply it" in _run("configure", "--no-clipboard").output
+    assert runtime.restarts == 1 and runtime.login_item is True and runtime.starts == [False, False]
+
+
+def test_start_at_login_and_stop_takes_it_back_out(api: List[Dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    _run("register", "--exec-env", "GOPATH")
+    runtime = _Runtime(monkeypatch)
+    both = CliRunner().invoke(cli.device_group, ["start", "--foreground", "--at-login"])
+    assert both.exit_code != 0 and "cannot be used together" in both.output
+    started = _run("start", "--at-login")
+    assert runtime.starts == [True] and "It starts each time you log in (/login-items/default)" in started.output
+    assert "but not GOPATH" in started.output  # what a command will not see when started at login
+    assert json.loads(_run("status", "--json").output)["at_login"] is True
+    again = CliRunner().invoke(cli.device_group, ["start"])
+    assert again.exit_code != 0 and "already running" in again.output
+    stopped = _run("stop")
+    assert "Stopped device" in stopped.output and "It no longer starts at login" in stopped.output
+    assert runtime.login_item is False and not (dh.device_home("default") / dh.PID_FILE).exists()
+    # A device started from a terminal is handed to the login item.
+    _run("start")
+    _run("start", "--at-login")
+    assert runtime.starts == [True, False, True] and runtime.login_item is True
+    assert _run("revoke").exit_code == 0 and runtime.login_item is False
+
+
+def test_connect_registers_and_starts_in_one_command(api: List[Dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+                                                     tmp_path: Path) -> None:
+    runtime = _Runtime(monkeypatch)
+    result = _run("connect", "--name", "laptop", "--clipboard", "--api-url", "http://localhost:8000")
+    assert result.exit_code == 0, result.output
+    assert "Registered 'laptop'" in result.output
+    assert "Device 'laptop' is running" in result.output and "connected; your agents can use it" in result.output
+    assert [c["method"] for c in api] == ["POST"] and runtime.starts == [False]
+    assert dh.load_config(dh.device_home("default")) == {"folders": [], "clipboard": True}
+    # Again with nothing new: no second registration, no restart.
+    again = _run("connect")
+    assert "is running" in again.output and len(api) == 1 and runtime.starts == [False]
+    # Again with a change: applied, and the running device restarts.
+    shared = tmp_path / "projects"
+    shared.mkdir()
+    changed = _run("connect", "--share", str(shared))
+    assert str(shared.resolve()) in changed.output and runtime.starts == [False, False] and len(api) == 1
+    # Stopped: connect starts it.
+    _run("stop")
+    assert "is running" in _run("connect").output and runtime.starts == [False, False, False]
+
+
+def test_connect_signs_in_when_there_is_no_sign_in_or_it_has_ended(api: List[Dict[str, Any]],
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    _Runtime(monkeypatch)
+    signed_in: List[str] = []
+    state = {"credential": False, "expired": True}
+
+    def headers() -> Dict[str, str]:
+        if not state["credential"]:
+            raise cli.click.ClickException("Not signed in to http://localhost:8000.")
+        return {"Authorization": "Bearer t"}
+
+    def sign_in(ctx: Any, api_url: str) -> None:
+        signed_in.append(api_url)
+        state["credential"] = True
+
+    real = cli.api_request
+
+    def request(method: str, url: str, **kwargs: Any) -> Any:
+        if state["expired"] and method == "POST":
+            state["expired"] = False
+            raise cli.CliError("Your sign-in to http://localhost:8000 has expired", kind="auth", status=401)
+        return real(method, url, **kwargs)
+
+    monkeypatch.setattr(cli, "get_api_headers", headers)
+    monkeypatch.setattr(cli, "_sign_in", sign_in)
+    monkeypatch.setattr(cli, "api_request", request)
+    result = _run("connect", "--clipboard", "--api-url", "http://localhost:8000")
+    assert result.exit_code == 0, result.output
+    # Once because nothing was stored, once more because the stored sign-in had ended.
+    assert signed_in == ["http://localhost:8000", "http://localhost:8000"]
+    assert dh.load_registration(dh.device_home("default")).device_id == "dev-1"
+
+
+def test_connect_asks_what_to_share_in_a_terminal_and_says_when_nothing_is_shared(
+        api: List[Dict[str, Any]], monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _Runtime(monkeypatch)
+    nothing = _run("connect")  # not a terminal: nothing is asked and nothing is shared
+    assert "It shares nothing yet" in nothing.output
+    assert dh.load_config(dh.device_home("default")) == {"folders": []}
+    shared = tmp_path / "projects"
+    shared.mkdir()
+    asked = cli._asked_config  # the prompts, answered: clipboard yes, a folder, commands no, processes yes
+    answers = iter([True, False, True])
+    monkeypatch.setattr(cli.click, "confirm", lambda text, default=False: next(answers))
+    monkeypatch.setattr(cli.click, "prompt", lambda text, default="", show_default=False: str(shared))
+    assert asked({}) == {"clipboard": True, "folders": [str(shared.resolve())], "exec": False, "processes": True}
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
+    answers = iter([False])
+    monkeypatch.setattr(cli.click, "prompt", lambda text, default="", show_default=False: "")
+    assert asked({"folders": []}) == {"folders": [], "clipboard": False}
+
+
+def test_the_login_item_is_a_launchd_agent_on_macos_and_a_systemd_user_unit_on_linux(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import plistlib
+
+    from motet_sdk.cli import device_service as service
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("PATH", "/opt/homebrew/bin:/usr/bin")
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    ran: List[List[str]] = []
+
+    class _Done:
+        def __init__(self, code: int) -> None:
+            self.returncode, self.stdout, self.stderr = code, "", ""
+
+    def call(argv: Any) -> _Done:
+        ran.append(list(argv))
+        return _Done(113 if argv[:2] == ["launchctl", "print"] else 0)
+
+    monkeypatch.setattr(service, "_call", call)
+    monkeypatch.setattr(service.os, "getuid", lambda: 501)
+    argv = ["/venv/bin/python", "-m", "motet_device", "--home", "/home dir/default"]
+    log = tmp_path / "runtime.log"
+
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    assert not service.installed("default")
+    path = service.install("default", argv=argv, log=log)
+    assert path == tmp_path / "Library" / "LaunchAgents" / "dev.motet.device.default.plist" and service.installed("default")
+    agent = plistlib.loads(path.read_bytes())
+    assert agent["ProgramArguments"] == argv and agent["RunAtLoad"] is True
+    assert agent["KeepAlive"] == {"SuccessfulExit": False} and agent["StandardOutPath"] == str(log)
+    assert agent["EnvironmentVariables"] == {"PATH": "/opt/homebrew/bin:/usr/bin", "LANG": "en_US.UTF-8"}
+    assert ran[0] == ["launchctl", "bootout", "gui/501/dev.motet.device.default"]
+    assert ran[-1] == ["launchctl", "bootstrap", "gui/501", str(path)]
+    ran.clear()
+    assert service.remove("default") is True and not path.exists() and service.remove("default") is False
+    assert ran[0] == ["launchctl", "bootout", "gui/501/dev.motet.device.default"]
+
+    monkeypatch.setattr(service.platform, "system", lambda: "Linux")
+    ran.clear()
+    path = service.install("default", argv=argv, log=log)
+    assert path == tmp_path / ".config" / "systemd" / "user" / "motet-device-default.service"
+    text = path.read_text()
+    assert "ExecStart=/venv/bin/python -m motet_device --home '/home dir/default'\n" in text
+    assert "Restart=on-failure\n" in text and "RestartPreventExitStatus=2\n" in text
+    assert f"StandardOutput=append:{log}\n" in text and "WantedBy=default.target\n" in text
+    assert "Environment=PATH=/opt/homebrew/bin:/usr/bin\n" in text
+    assert ran == [["systemctl", "--user", "daemon-reload"],
+                   ["systemctl", "--user", "enable", "--now", "motet-device-default.service"]]
+    ran.clear()
+    service.restart("default")
+    assert service.remove("default") is True and not path.exists()
+    assert ran == [["systemctl", "--user", "restart", "motet-device-default.service"],
+                   ["systemctl", "--user", "disable", "--now", "motet-device-default.service"],
+                   ["systemctl", "--user", "daemon-reload"]]
+
+    monkeypatch.setattr(service.platform, "system", lambda: "Windows")
+    with pytest.raises(cli.click.ClickException, match="macOS and Linux"):
+        service.install("default", argv=argv, log=log)
+    monkeypatch.setattr(service.platform, "system", lambda: "Darwin")
+    with pytest.raises(cli.click.ClickException, match="cannot start at login"):
+        service.install("my profile", argv=argv, log=log)

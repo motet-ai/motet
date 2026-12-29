@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     CLI commands for managing service account tokens over the public API.
@@ -32,7 +32,9 @@ Usage:
 Notes:
     - ``--scope deploy`` (the default) gives a token that reaches only the
       deploy routes (``motet deploy`` in CI); ``--scope api`` one that
-      reaches every route its roles allow. ``--expires-days`` is 90 by
+      reaches every route its roles allow; ``--scope cost`` only the cost
+      reads; ``--scope erase`` (with ``--roles tenant-admin``) only deleting
+      all of a person's data. ``--expires-days`` is 90 by
       default, 365 at most
     - Tokens are prefixed with "sa_" for identification
     - Creating, listing and revoking need ``tenant-admin`` (own tenant, roles
@@ -73,8 +75,9 @@ def service_account_group() -> None:
     default="",
     help="Comma-separated roles (e.g. 'ci'). Omit for none. A tenant admin grants only roles it holds.",
 )
-@click.option("--scope", type=click.Choice(["deploy", "api"]), default="deploy", show_default=True,
-              help="deploy: only the deploy routes (motet deploy in CI); api: every route its roles allow")
+@click.option("--scope", type=click.Choice(["deploy", "api", "cost", "erase"]), default="deploy", show_default=True,
+              help="deploy: only the deploy routes (motet deploy in CI); api: every route its roles allow; "
+                   "cost: only the cost reads; erase: only deleting all of a person's data (with --roles tenant-admin)")
 @click.option("--expires-days", default=90, type=click.IntRange(1, 365), show_default=True,
               help="Lifetime in days (365 at most)")
 @click.option(

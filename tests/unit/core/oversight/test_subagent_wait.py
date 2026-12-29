@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     A parent turn waiting on its sub-agents' approvals:
@@ -37,8 +37,10 @@ from typing import Any, List
 
 import pytest
 
+from motet.core.commands.builtin.tool import record_awaited_result
 from motet.core.orchestration.turn import subagent_wait
 from motet.core.security.encrypted_payload_store import SyncEncryptedPayloadStore
+from motet.core.tools.tool_transcripts import ToolInvocation
 from tests.fixtures.memory_redis import MemoryRedis
 from tests.fixtures.sealed_command_store import KeyService
 
@@ -100,11 +102,16 @@ def test_the_resume_rebuilds_the_spawn_result_in_task_order(redis: MemoryRedis, 
                                 project_id="default", spawn_wait_id=wait_id, spawn_tool_call_id="call_spawn")
     loop_data = SimpleNamespace(conversation_history=[], spawn_children=[], stream_key=None, tool_summaries=[],
                                 current_iteration=2)
-    motet = SimpleNamespace(**vars(PARENT), artifact_store=None, stream_event=lambda *a, **k: None)
+    memory = _Records(_waited())
+    motet = SimpleNamespace(**vars(PARENT), artifact_store=None, stream_event=lambda *a, **k: None, memory=memory,
+                            stack=SimpleNamespace(config=None), command_id="cmd")
     (obs,) = resume._finish_spawn_wait(motet, loop_data, checkpoint)
     assert obs["tool_call_id"] == "call_spawn" and obs["name"] == "core.spawn_agents"
     assert obs["content"].index("Prices are 12 EUR") < obs["content"].index("Issue #7 opened")
     assert loop_data.conversation_history[-1].content == obs["content"]
+    # The call's record, which later turns' history is built from, holds the outcome in place of the wait.
+    assert "spawn_waiting" not in memory.held["call_spawn"]["preview_observation"]
+    assert memory.held["call_spawn"]["sub_agent_ids"] == ["c1", "c2"]
 
     # The result answers the call the model made, also one that named core.ask_agent.
     loop_data.conversation_history = [Message(role="assistant", content="", tool_calls_canonical=[
@@ -115,6 +122,67 @@ def test_the_resume_rebuilds_the_spawn_result_in_task_order(redis: MemoryRedis, 
     row = loop_data.tool_summaries[-1]
     assert (row["tool_name"], row["status"], row["step"]) == ("core.ask_agent", "success", 2)
     assert "preview" not in row  # the result's text is the model's: a notice from Motet is not shown to the person
+
+
+class _Records:
+    """A conversation's tool records, one a call."""
+
+    def __init__(self, *records: Any) -> None:
+        self.held = {r.tool_call_id: r.model_dump(mode="json", exclude_none=True) for r in records}
+
+    def recall_conversation(self, **_kwargs: Any) -> List[Any]:
+        return [SimpleNamespace(id=key, metadata=value) for key, value in self.held.items()]
+
+    def store_memory(self, *, metadata: Any, **_kwargs: Any) -> Any:
+        self.held[metadata["tool_call_id"]] = metadata
+        return {"id": metadata["tool_call_id"]}
+
+
+def _waited(tool_name: str = "core.spawn_agents", arguments: str = "{}") -> ToolInvocation:
+    return ToolInvocation(tool_name=tool_name, tool_call_id="call_spawn", status="success", task_id="t0",
+                          arguments_json=arguments, conversation_id="parent-c", result_cut=True,
+                          preview_observation='{"spawn_waiting": ...')
+
+
+def _record_after(record: ToolInvocation, result: Any) -> Any:
+    memory = _Records(record)
+    motet = SimpleNamespace(**vars(PARENT), memory=memory, stack=SimpleNamespace(config=None), command_id="cmd")
+    record_awaited_result(motet, tool_call_id="call_spawn", result=result)
+    return ToolInvocation.model_validate(memory.held["call_spawn"])
+
+
+@pytest.mark.parametrize("through_dispatcher", [False, True])
+def test_a_waited_spawn_keeps_its_sub_agents_ids_for_later_turns(through_dispatcher: bool) -> None:
+    rows = [{"task": "Read the reports. " * 30, "status": "success", "response": "ok", "child_conversation_id": cid}
+            for cid in ("c1", "c2")]
+    envelope = {"status": "success", "result": {"results": rows, "artifact_id": "art-1"}, "text": "1. " + "x" * 400}
+    record = _waited()
+    if through_dispatcher:
+        record = _waited("core.tool_call", json.dumps({"tool_name": "core.spawn_agents", "parameters": {}}))
+        envelope = {"status": "success", "result": envelope}
+    after = _record_after(record, envelope)
+    assert after.sub_agent_ids == ["c1", "c2"] and after.artifact_id == "art-1"
+    assert "spawn_waiting" not in after.preview_observation
+    assert after.task_id == "t0"  # still the call of the slice that made it, which the turn's row reads
+
+
+def test_a_waited_ask_that_failed_is_recorded_as_an_error() -> None:
+    after = _record_after(_waited("core.ask_agent"), {"status": "error", "error": "They declined.", "meta": {}})
+    assert after.status.value == "error" and "They declined." in after.error_summary
+
+
+def test_an_answer_to_a_call_with_no_record_changes_nothing() -> None:
+    memory = _Records()
+    record_awaited_result(SimpleNamespace(**vars(PARENT), memory=memory), tool_call_id="call_spawn", result={})
+    assert memory.held == {}
+
+
+def test_a_record_that_cannot_be_read_does_not_fail_the_resumed_turn() -> None:
+    def unreachable(**_kwargs: Any) -> Any:
+        raise ConnectionError("store unreachable")
+
+    motet = SimpleNamespace(**vars(PARENT), memory=SimpleNamespace(recall_conversation=unreachable))
+    record_awaited_result(motet, tool_call_id="call_spawn", result={})
 
 
 def test_a_decision_on_a_sub_agents_request_resumes_the_sub_agent(redis: MemoryRedis, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-30
+Last Modified: 2026-12-28
 
 Description:
     A real ``DeviceRuntime`` and a stand-in broker seat both dial a relay
@@ -206,11 +206,16 @@ async def test_the_device_keeps_the_token_its_welcome_hands_out_and_connects_wit
 
     relay._auth_device = watching
     open_relay = lambda: asyncio.open_connection("127.0.0.1", relay.port)  # noqa: E731
-    client = proto.RelayDeviceClient(open_relay, token="ld_alice", device_id="dev_alice", on_token=kept.append)
+    welcomed: List[bool] = []
+    client = proto.RelayDeviceClient(open_relay, token="ld_alice", device_id="dev_alice", on_token=kept.append,
+                                     on_connected=lambda: welcomed.append(client.connected))
+    assert not client.connected
     await client._connect()
     client.close()
+    assert not client.connected
     await client._connect()
     client.close()
+    assert welcomed == [True, True]  # told at each welcome, with the connection held
     assert kept == relay_auth.handed == ["ld_next_1", "ld_next_2"]
     assert sent == ["ld_alice", "ld_next_1"]
 

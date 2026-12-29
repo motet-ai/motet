@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-02
+Last Modified: 2026-12-25
 
 Description:
     API endpoints for managing artifacts (uploads, downloads, listing).
@@ -101,6 +101,7 @@ from ..shared.auth import (
     get_current_principal, get_seat_lease_principal, is_platform_admin, is_tenant_admin, require_tenant_access,
 )
 from ..shared.identity import get_principal_context
+from ..shared.open_requests import work_to_finish
 from ..shared.models import PrincipalLabel
 from ..shared.scope import ManageAppScope, admin_project_scope, get_manage_app_scope, project_in_scope
 from ....core.types import Principal
@@ -665,7 +666,8 @@ async def _run_reindex_job(task_id: str, command: Any, state: Dict[str, Any]) ->
     running = {**state, "status": "running", "error": None, "result": None}
     _store_reindex_task_state(task_id, running)
     try:
-        result = await asyncio.to_thread(global_invoker.execute_command, command)
+        with work_to_finish():  # only this process writes how the job ended
+            result = await asyncio.to_thread(global_invoker.execute_command, command)
         result_data = result.get("data") if isinstance(result, dict) else None
         metadata = {}
         if isinstance(result_data, dict):

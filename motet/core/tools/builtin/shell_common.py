@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-20
+Last Modified: 2026-12-24
 
 Description:
     ``core.code_shell`` (the agent's own code, in the conversation
@@ -20,6 +20,8 @@ Description:
       placed under its workspace folder ``/scratch/skills/<name>``;
       ``skill_files_with_links`` adds the sibling skills it links to by
       relative path, each under its own folder;
+    * ``shell_argv``: the argv a command runs as, by bash reading no startup
+      file;
     * ``run_argv``: the input artifacts read and placed, the argv run in the
       resolved workspace (``workspace_exec.run_in_workspace``), the named
       outputs saved as the caller's artifacts, and one result: ``ok`` with
@@ -37,9 +39,14 @@ Dependencies:
 Usage:
     command, call = parse_shell_call(params)
     workspace = resolve_workspace(params.get("workspace"), kept=CONVERSATION, ...)
-    return run_argv(motet, workspace, ["bash", "-lc", command], call, tool_name="core.code_shell")
+    return run_argv(motet, workspace, shell_argv(command), call, tool_name="core.code_shell")
 
 Notes:
+    - A workspace's home is ``/scratch``, which every command can write,
+      so bash is run non-login with ``--norc``: it reads no
+      ``~/.bash_profile``, ``~/.bash_login``, ``~/.profile``,
+      ``~/.bash_logout`` or ``~/.bashrc``, and no ``/etc/profile``. ``PATH``
+      and every other variable are the workspace image's.
     - An input artifact the call cannot read refuses the whole call; an
       output that cannot be read back or saved is an ``output_errors`` entry.
     - Outputs are captured only after a successful run (exit 0, no
@@ -53,6 +60,9 @@ Notes:
       run wrote there is kept like an ``output_paths`` file and handed to
       the user with the reply (the result's ``media``). An ``output_paths``
       file outside it is kept without going to the user.
+    - A command stopped at the time limit of the call that sent it, before
+      its own ``timeout_seconds``, carries ``timeout_note`` saying so and how
+      long it waited for its turn.
     - A command the workspace killed (past its memory, or past its disk
       limit on a Docker volume with no quota) is ``failed`` with
       ``killed_for`` (``memory`` or ``disk``) and ``killed_note`` naming the
@@ -189,6 +199,16 @@ RESET_DESCRIPTION = (
     "true discards this workspace first (every file under /scratch, installed packages, running processes), so the "
     "command runs in an empty one; artifacts are kept. Use it when the workspace is in a bad state. Default false."
 )
+
+
+def shell_argv(command: str) -> List[str]:
+    """The argv both shells and the process tools run ``command`` with: bash reading no startup file.
+
+    Not a login shell, which would read the profile and logout files under
+    ``HOME``. ``--norc``, because bash reads ``~/.bashrc`` even for ``-c``
+    when its stdin is a socket (a managed process's input pipe can be one).
+    """
+    return ["bash", "--norc", "-c", command]
 
 
 class ArtifactInput(BaseModel):
@@ -365,6 +385,16 @@ def run_argv(
     return ok(result, media=media)
 
 
+def call_limit_note(waited_s: float, *, skill: bool) -> str:
+    """What the agent is told when its own call ran out of time, not the command's ``timeout_seconds``."""
+    from motet.core.tools.name_hints import model_tool_name
+
+    waited = f" It waited {round(waited_s)} s for another command in this workspace first." if waited_s >= 1 else ""
+    process = model_tool_name("core.skill_process" if skill else "core.code_process")
+    return (f"This tool call's time limit ended, so the workspace stopped the command before its own timeout.{waited} "
+            f"For work that takes this long, start it with {process}.")
+
+
 def account_needed_note() -> str:
     """What the agent is told when a failed command seems to need an account its workspace was not given."""
     from motet.core.tools.name_hints import model_tool_name
@@ -494,6 +524,8 @@ def _lead(result: Dict[str, Any], r: ExecutionResult, accounts: Sequence[str] = 
     first.
     """
     lead: Dict[str, Any] = {}
+    if r.stopped_at_call_limit:
+        lead["timeout_note"] = call_limit_note(r.waited_s, skill=skill)
     if r.killed_for:
         lead.update(killed_for=r.killed_for, killed_note=r.killed_note)
     if r.network_refused:
@@ -590,5 +622,5 @@ def shell_observation(label: str) -> Callable[[Dict[str, Any]], str]:
 
 __all__ = [
     "ArtifactInput", "MIN_OUTPUT_BYTES", "RESET_DESCRIPTION", "ShellCall", "parse_shell_call", "process_status",
-    "run_argv", "shell_observation", "skill_files_with_links", "skill_folder_files",
+    "run_argv", "shell_argv", "shell_observation", "skill_files_with_links", "skill_folder_files",
 ]

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-06
+Last Modified: 2026-12-26
 
 Description:
     Two tools, one implementation, split by place the way the shells are:
@@ -23,11 +23,12 @@ Description:
     dev server, a test watcher, a skill's model server, a REPL. One tool
     per place, with ``action``:
 
-    * ``start``: run ``command`` (``bash -lc``) under ``name``, waiting for
+    * ``start``: run ``command`` (``bash -c``) under ``name``, waiting for
       ``ready_port`` or ``ready_text`` when given, never for the process;
     * ``list``: every process with its state, pid, exit code and usage;
     * ``read``: its output (stdout and stderr), from ``offset`` or what came
-      since the last read, waiting up to ``wait_seconds`` for some;
+      since the last read, waiting up to ``wait_seconds`` for some, or
+      with ``until_exit`` for the process to end;
     * ``write``: text to a process started with ``stdin``; ``close`` ends
       its input;
     * ``stop``: SIGTERM, then SIGKILL after ``grace_seconds``;
@@ -93,9 +94,11 @@ from motet.core.execution.workspace_seat_client import WorkspaceProcessError
 from motet.core.seat.workspace_server import size_text
 from motet.core.skills.turn_skills import SKILL_PROCESS_TOOL, SKILL_SHELL_TOOL, SkillRefused
 from motet.core.tools.protocol import err, ok
+from motet_sdk.process.managed import END_WAIT_MAX_S, READ_WAIT_MAX_S
 
 from ..registry import ToolRegistry
 from .code_shell import CODE_SHELL_TOOL
+from .shell_common import shell_argv
 from .workspace_files import Target, code_target, skill_target
 
 CODE_PROCESS_TOOL = "core.code_process"
@@ -118,7 +121,7 @@ class _Process(BaseModel):
         "The process's name, chosen at start (1 to 32 letters, digits, '_', '.' or '-', e.g. 'web'); every action "
         "but list and status names it."))
     command: Optional[str] = Field(default=None, description=(
-        "start: the shell command to keep running, run with bash -lc from cwd (e.g. 'npm run dev'). Do not end it "
+        "start: the shell command to keep running, run with bash -c from cwd (e.g. 'npm run dev'). Do not end it "
         "with '&'."))
     cwd: Optional[str] = Field(default=None, description="start: working directory, relative to the base or absolute "
                                                          "under /scratch; the base when omitted.")
@@ -138,9 +141,14 @@ class _Process(BaseModel):
     offset: Optional[int] = Field(default=None, ge=0, description=(
         "read: output position to read from, a next_offset an earlier read or write returned. Omit to get what came "
         "since your last read (the newest 32 KiB when more came)."))
-    wait_seconds: float = Field(default=0, ge=0, le=30, description=(
+    wait_seconds: Optional[float] = Field(default=None, ge=0, le=END_WAIT_MAX_S, description=(
         "read: wait up to this long (at most 30) for new output, answering as soon as some arrives or the process "
-        "ends. After a write, read with a few seconds to get its answer."))
+        "ends. After a write, read with a few seconds to get its answer. With until_exit it is how long to wait for "
+        "the process to end (at most 240, and 240 when omitted)."))
+    until_exit: bool = Field(default=False, description=(
+        "read: wait for the process to end instead of answering at the first new output: the way to wait for a "
+        "command that ends by itself. Answers when it has ended or wait_seconds have passed, with its state and its "
+        "newest output; read again while the state is running."))
     text: Optional[str] = Field(default=None, description=(
         "write: text to send to the process's input (at most 64 KiB); include the newline a line needs. Input is not "
         "echoed into the output."))
@@ -192,18 +200,25 @@ def _header(target: Target, p: _Process) -> Dict[str, Any]:
         raise ValueError(f"{p.action} names the process: pass name")
     header: Dict[str, Any] = {"action": p.action, "name": p.name}
     if p.action == "start":
-        if not (p.command or "").strip():
+        command = p.command or ""
+        if not command.strip():
             raise ValueError("start runs a command: pass command")
         if p.ready_port is not None and p.ready_text:
             raise ValueError("pass ready_port or ready_text, not both")
-        header.update(argv=["bash", "-lc", p.command], stdin=p.stdin,
+        header.update(argv=shell_argv(command), stdin=p.stdin,
                       cwd=normalize_scratch_path(p.cwd, field_name="cwd", base=target.base) if p.cwd else target.base)
         for key, value in (("ready_port", p.ready_port), ("ready_text", p.ready_text),
                            ("ready_timeout", p.ready_timeout_seconds), ("restart", p.restart)):
             if value is not None:
                 header[key] = value
     elif p.action == "read":
-        header.update(offset=p.offset, wait_seconds=p.wait_seconds)
+        wait = p.wait_seconds if p.wait_seconds is not None else (END_WAIT_MAX_S if p.until_exit else 0.0)
+        if wait > READ_WAIT_MAX_S and not p.until_exit:
+            raise ValueError(f"wait_seconds is at most {READ_WAIT_MAX_S:g} for new output; pass until_exit: true to "
+                             f"wait up to {END_WAIT_MAX_S:g} for the process to end")
+        header.update(offset=p.offset, wait_seconds=wait)
+        if p.until_exit:
+            header["until_exit"] = True
     elif p.action == "write":
         if p.text is None and not p.close:
             raise ValueError("write sends text, or closes the input with close: true")
@@ -220,7 +235,7 @@ def _stamp(seconds: Any) -> Optional[str]:
 def _record(row: Dict[str, Any]) -> Dict[str, Any]:
     """A process as the model reads it: its command as written, times as UTC, the log's path."""
     argv = list(row.get("argv") or [])
-    command = argv[2] if argv[:2] == ["bash", "-lc"] and len(argv) == 3 else " ".join(argv)
+    command = argv[-1] if argv and argv == shell_argv(argv[-1]) else " ".join(argv)
     out = {"name": row.get("name"), "state": row.get("state"), "command": command, "cwd": row.get("cwd"),
            "pid": row.get("pid"), "exit_code": row.get("exit_code"), "started_at": _stamp(row.get("started_at")),
            "ended_at": _stamp(row.get("ended_at")), "cpu_seconds": row.get("cpu_seconds"),
@@ -275,6 +290,14 @@ def pause_note() -> str:
     )
 
 
+def files_note(place: ProcessPlace) -> str:
+    """What the agent is told when a read finds its process ended: a process's files are not kept by themselves."""
+    from motet.core.tools.name_hints import model_tool_name
+
+    return (f"Files this process wrote are not kept or sent to the person. To keep or send one, call "
+            f"{model_tool_name(place.shell)} with output_paths naming it.")
+
+
 def _result(place: ProcessPlace, action: str, answer: Dict[str, Any]) -> Dict[str, Any]:
     if action == "list":
         return {"processes": [_record(row) for row in answer.get("processes") or []]}
@@ -297,6 +320,9 @@ def _result(place: ProcessPlace, action: str, answer: Dict[str, Any]) -> Dict[st
             lines.append(f"[{result['skipped']} bytes before this were skipped]")
         lines.append(str(result.get("output") or "").rstrip("\n") or "[no new output]")
         lines.append(f"[{place.tool}: next_offset={result.get('next_offset')}]")
+        if record.get("exit_code") is not None:
+            result["files_note"] = files_note(place)
+            lines.append(f"[{result['files_note']}]")
         result["text"] = "\n".join(lines)
     return result
 
@@ -335,10 +361,17 @@ def _description(place: ProcessPlace) -> str:
         f"Start and manage a long-running process in {place.where}: a dev server, a test watcher, a server a skill "
         "keeps loaded, or a REPL. Use it for anything that must keep running after one call: a process a "
         f"{place.shell} call leaves running ends with that call, so '&' there does not work. Reach a server it "
-        f"starts from {place.shell} on localhost. Do not use it for a command that finishes: run that with "
-        f"{place.shell}. One action per call: start (command under a name; ready_port or ready_text waits until it "
-        "is ready), list, read (its output since your last read, or from offset; wait_seconds waits for new "
-        "output), write (text to a process started with stdin: true; close ends its input), stop, status (the "
+        f"starts from {place.shell} on localhost. Do not use it for a command that ends by itself within 5 "
+        f"minutes: run that with {place.shell}, and start a longer one here. The one exception is while other agents "
+        "work in the same workspace (your task says so, or a sub-agent you started has not finished): then start "
+        f"any command that may take over 30 seconds here, since theirs wait for a {place.shell} command and not for a "
+        f"process; a timing run stays in {place.shell}, since beside other commands its numbers are off. Wait for such "
+        "a command with read and until_exit set to true, again while its state is running, and check exit_code. Its "
+        f"files are not kept or sent to the user by themselves: when it has ended, call {place.shell} with "
+        "output_paths naming them (one under /scratch/outputs goes to the user). One action "
+        "per call: start (command under a name; ready_port or ready_text waits until it is ready), list, read (its "
+        "output since your last read, or from offset; wait_seconds waits for new output, or with until_exit for "
+        "the process to end), write (text to a process started with stdin: true; close ends its input), stop, status (the "
         "workspace's disk use, largest folders and files, processes and previews: use it when the disk fills). At "
         "most 8 run at once. A process ends when it is stopped or the workspace is reset. It does not keep the "
         "workspace awake: when the organization goes quiet the workspace pauses with the process, which resumes "
@@ -349,7 +382,7 @@ def _description(place: ProcessPlace) -> str:
         "finishes in minutes. For unattended work on a timetable, use a schedule (core.schedule_command) instead."
         f"{skill_note} Returns the process (name, state, pid, exit_code, started_at, log), start's ready, "
         "ready_note and pause_note (when it pauses and what that means for the person's accounts: pass it on when "
-        "the work should go on while they are away), and read's output with next_offset; list returns every "
+        "the work should go on while they are away), and read's output with next_offset (and, once the process has ended, files_note); list returns every "
         "process; status returns disk, largest, processes and previews; offer_keep_running returns offered (true "
         "when the user sees the card) and text, which says why there is no card when there is none (the "
         "organization does not allow it, it is kept running already, or no program runs)."

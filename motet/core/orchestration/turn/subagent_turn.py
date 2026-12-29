@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-26
 
 Description:
     A ``core.spawn_agents`` child's run in its own conversation. The child
@@ -20,11 +20,21 @@ Description:
     (``AgentData.asked``) runs the same way, reading its stored turns first and
     storing the request there as its parent's message.
 
+    The reply's row holds the run's own messages: each reply that called tools
+    and each result as the model read it (thinking left out; the output of a
+    tool that may not be stored cut to a preview), with a reply the loop
+    went on after in its place. A later turn of the child
+    reads them whole, held to the history size of the run's model, and a
+    result that no longer fits is replaced by a note that names its saved
+    copy.
+
 Dependencies:
     - .turn_inbox: the conversation's marker and inbox, as the loop holds them
     - motet.core.conversations.children: the child conversation's rows
     - motet.core.tools.builtin.spawn_agents: what counts as a child's answer
     - .background_subagents: reporting to a parent that does not wait
+    - .agent_turn: the history size of a child that is asked again
+    - motet.core.reasoning.react.loop_prompt_fit: saving copies of large results
 
 Usage:
     result = run_subagent(motet, data)          # in core.agent_loop
@@ -36,16 +46,21 @@ Notes:
       Stop on the parent stops the child and frees its conversation
     - A child that waits for an approval frees its conversation and claims it
       again to go on
+    - A large result with no saved copy is saved when the reply is stored, so
+      nothing rewrites a stored turn later
 """
 
 from __future__ import annotations
 
+import json
 import time
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import structlog
 
-from motet.core.types import INBOX_METADATA_KEY, Message, is_inbox_message
+from motet.core.types import (
+    INBOX_METADATA_KEY, RUN_STEP_KEY, TOOL_ARTIFACT_KEY, Message, inbox_key, is_inbox_message,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -98,6 +113,7 @@ def _with_stored_turns(motet: Any, data: Any) -> Any:
     from motet.core.commands.command_data_classes import PrepareContextData
     from motet.core.conversations.children import store_child_reply
     from motet.core.conversations.inbox import SENDER_PARENT
+    from motet.core.orchestration.turn.agent_turn import history_tokens_for_run
     from motet.core.orchestration.turn.phases import prepare_context
     from motet.core.orchestration.turn.prepare import to_turn_messages
     from motet.core.orchestration.turn.turn_inbox import inbox_message
@@ -105,8 +121,11 @@ def _with_stored_turns(motet: Any, data: Any) -> Any:
     request = inbox_message({"sender": SENDER_PARENT, "message_id": str(motet.command_id), "text": data.input},
                             at=time.time())
     system = list(data.conversation_history or [])
-    prepared = motet.do(prepare_context, data=PrepareContextData(messages=[*system, request],
-                                                                 include_memory_recall=False))
+    prepared = motet.do(prepare_context, data=PrepareContextData(
+        messages=[*system, request], include_memory_recall=False,
+        # The stored turns hold tool results in full, so they are held to what this run's model takes.
+        max_context_tokens=history_tokens_for_run(motet, data),
+    ))
     # Stored after the read, so the history holds it once. The store is a journaled call: a re-entry of this run
     # makes it again and is answered from the journal, so it may not be skipped then.
     store_child_reply(motet, child_cid=str(getattr(motet, "conversation_id", None) or ""), answer={}, joined=[request])
@@ -125,6 +144,7 @@ def finish_subagent(motet: Any, result: Dict[str, Any], *, told_before: Sequence
     ``told_before`` is what the person told the sub-agent before it waited for an approval.
     """
     from motet.core.conversations.children import store_child_reply
+    from motet.core.conversations.transcript_storage import not_stored_yet
     from motet.core.orchestration.turn.turn_inbox import hold_reason, turn_inbox
     from motet.core.tools.builtin.spawn_agents import child_answer
 
@@ -133,9 +153,14 @@ def finish_subagent(motet: Any, result: Dict[str, Any], *, told_before: Sequence
     answer = {} if waits else child_answer(result)
     joined = [m for m in inbox.with_taken([]) if is_inbox_message(m)]
     stored = False
-    if answer or joined:
-        stored = store_child_reply(motet, child_cid=str(getattr(motet, "conversation_id", None) or ""), answer=answer,
-                                   joined=joined)
+    child_cid = str(getattr(motet, "conversation_id", None) or "")
+    # A run that stopped without an answer (out of steps or budget) still leaves what it read.
+    ran = None if waits else _ran(inbox.history, joined) or None
+    if ran:
+        ran = not_stored_yet(motet, child_cid, ran)
+        _save_large(motet, ran)
+    if answer or joined or ran:
+        stored = store_child_reply(motet, child_cid=child_cid, answer=answer, joined=joined, ran=ran)
     if waits:
         inbox.settle(suspension_id=str(result.get("checkpoint_id") or ""))
     else:
@@ -145,6 +170,89 @@ def finish_subagent(motet: Any, result: Dict[str, Any], *, told_before: Sequence
     if told:
         finished["person_messages"] = told
     return finished
+
+
+def _ran(history: Sequence[Message], joined: Sequence[Message]) -> List[Message]:
+    """What this run added to ``history``, as its model read it: each reply that called tools, their results, and
+    what joined it (the messages people sent, and a reply the loop went on after), each in its place.
+
+    A later turn of the sub-agent reads these as they are. Thinking is left out, as from any conversation's
+    history, and the output of a tool that may not be stored is cut to the preview a tool record keeps.
+    """
+    from motet.core.conversations.transcript_replay import TURN_SEQUENCE_KEY
+
+    start = max((i for i, m in enumerate(history) if TURN_SEQUENCE_KEY in (m.metadata or {})), default=-1) + 1
+    own = history[start:]
+    joined_keys = {inbox_key(m) for m in joined}
+    ran: List[Message] = []
+    for index, message in enumerate(own):
+        if is_inbox_message(message):
+            if inbox_key(message) in joined_keys:
+                ran.append(message.model_copy(update={
+                    "content_parts": None, "reasoning_content": None, "reasoning_blocks": None}))
+            continue
+        if message.role != "assistant":
+            continue
+        results = _results_of_step(own, index)
+        # A provider's own tool calls go with its blocks, which are not kept; a call with no result would be refused.
+        # The arguments are stored once, as the JSON a provider is sent.
+        calls = [c.model_copy(update={"arguments": None}) for c in message.tool_calls_canonical or []
+                 if c.kind != "provider" and c.call_id in results]
+        if not calls:
+            continue  # the reply, which the row stores with its figures, or a provider's step
+        ran.append(message.model_copy(update={
+            "tool_calls_canonical": calls, "reasoning_content": None, "reasoning_blocks": None, "content_parts": None,
+            "metadata": {**(message.metadata or {}), RUN_STEP_KEY: True},
+        }))
+        ran.extend(_kept_result(results[call.call_id], call) for call in calls)
+    return ran
+
+
+def _results_of_step(messages: Sequence[Message], index: int) -> Dict[Optional[str], Message]:
+    """The tool results of the reply at ``index`` by call id: those before the next reply that called tools.
+
+    Not looked up over the whole run, because a provider may use a call id again in a later reply.
+    """
+    found: Dict[Optional[str], Message] = {}
+    for message in messages[index + 1:]:
+        if message.role == "assistant" and message.tool_calls_canonical:
+            break
+        if message.role == "tool":
+            found[message.tool_call_id] = message
+    return found
+
+
+def _kept_result(result: Message, call: Any) -> Message:
+    """One tool result as the turn stores it: whole, or a preview when its tool's output may not be stored."""
+    from motet.core.commands.builtin.tool import tool_output_may_be_stored
+    from motet.core.orchestration.context.prompt_fit import CLEARED_KEY, NO_STORE_KEY
+    from motet.core.reasoning.react.loop_observations import dispatched_tool_name
+    from motet.core.tools.result_formatting import HISTORY_RESULT_CHARS, cut_result_note
+
+    metadata = {**(result.metadata or {}), RUN_STEP_KEY: True}
+    update: Dict[str, Any] = {"content_parts": None, "metadata": metadata}
+    content = result.content or ""
+    if len(content) > HISTORY_RESULT_CHARS and not metadata.get(TOOL_ARTIFACT_KEY) and not metadata.get(CLEARED_KEY):
+        try:
+            arguments = json.loads(call.arguments_json or "{}")
+        except ValueError:
+            arguments = {}
+        target = dispatched_tool_name(call.tool_name, tool_call={"arguments": arguments})
+        if metadata.get(NO_STORE_KEY) or not tool_output_may_be_stored(target):
+            update["content"] = f"{content[:HISTORY_RESULT_CHARS]}...\n[{cut_result_note(None)}]"
+            metadata[CLEARED_KEY] = True
+    return result.model_copy(update=update)
+
+
+def _save_large(motet: Any, ran: List[Message]) -> None:
+    """Save a copy of each large result that has none, so a later turn that shortens it can name the copy.
+
+    Every result here may be stored: the others are cut already. ``ran`` is changed in place.
+    """
+    from motet.core.orchestration.context.prompt_fit import is_large_output, save_copies
+    from motet.core.reasoning.react.loop_prompt_fit import output_saver
+
+    save_copies([m for m in ran if is_large_output(m)], output_saver(motet, saved_when="turn_end"))
 
 
 def free_lost_subagent(motet: Any, child_cid: str) -> None:

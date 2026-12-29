@@ -5,7 +5,7 @@
  * Licensed under the Apache License, Version 2.0. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-07
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Typed client for conversation cost rollups on /api/v1/cost, and the
@@ -14,6 +14,11 @@
  *     the conversation rollup after the stop minus the rollup when the turn
  *     was sent. The rollup includes calls not yet ingested, so the stopped
  *     call's estimated usage shows up within a few seconds.
+ *
+ *     ``getPeopleCost`` reads what each person cost over a range of UTC
+ *     days (GET /api/v1/cost/people), for an application's backend holding
+ *     a service account of the scope ``cost``: a user's own token is
+ *     refused it.
  *
  * Dependencies:
  *     - utils/formatting: knownCostUsd
@@ -26,10 +31,12 @@
  *       baseline,
  *       fetchSummary: () => getConversationCostSummary(access, cid),
  *     });
+ *     // On your backend, with a ``cost`` service account's token:
+ *     const page = await getPeopleCost(access, { from: "2026-12-01", to: "2026-12-31", provider: "portal" });
  */
 
 import { knownCostUsd } from "../utils/formatting.ts";
-import { apiFetch, type AccessSource } from "./access.ts";
+import { apiFetch, apiJson, type AccessSource } from "./access.ts";
 
 export type ConversationCostResponse = {
   conversation_id: string;
@@ -75,6 +82,61 @@ export async function getConversationCost(
 ): Promise<number | null> {
   const summary = await getConversationCostSummary(access, conversationId);
   return summary ? summary.costUsd : null;
+}
+
+/** What one person's model calls cost over the days asked for. */
+export type PersonCost = {
+  /** The person's id (``idp:<provider>:<subject>`` for a user of your sign-in); ``anonymous`` sums calls without one. */
+  principal_id: string;
+  cost_usd: number;
+  requests: number;
+  /** Calls with no price: counted in ``requests``, not in ``cost_usd``. */
+  unpriced_requests: number;
+  total_tokens: number;
+};
+
+export type PeopleCostResponse = {
+  tenant_id: string;
+  from: string;
+  to: string;
+  people: PersonCost[];
+  /** Everyone matched, on every page. */
+  total_people: number;
+  total_cost_usd: number;
+  total_requests: number;
+  total_tokens: number;
+  next_cursor: string | null;
+};
+
+export type PeopleCostQuery = {
+  /** First UTC day, ``YYYY-MM-DD``; today when left out. */
+  from?: string;
+  /** Last UTC day, included; the first day when left out. At most 31 days a call. */
+  to?: string;
+  /** Only the people this identity provider signed in. */
+  provider?: string;
+  /** Only this person. */
+  principalId?: string;
+  /** People a page, 500 at most (100 when left out). */
+  limit?: number;
+  /** ``next_cursor`` of the previous page. */
+  cursor?: string;
+};
+
+/**
+ * What each person cost over a range of UTC days, a page at a time, by person id.
+ * For a backend: the token is a service account's (scope ``cost``), never a user's.
+ */
+export function getPeopleCost(access: AccessSource, query: PeopleCostQuery = {}): Promise<PeopleCostResponse> {
+  const params = new URLSearchParams();
+  if (query.from) params.set("from", query.from);
+  if (query.to) params.set("to", query.to);
+  if (query.provider) params.set("provider", query.provider);
+  if (query.principalId) params.set("principal_id", query.principalId);
+  if (query.limit != null) params.set("limit", String(query.limit));
+  if (query.cursor) params.set("cursor", query.cursor);
+  const search = params.toString();
+  return apiJson<PeopleCostResponse>(access, `/api/v1/cost/people${search ? `?${search}` : ""}`);
 }
 
 /** Cost of one turn from the rollups before and after it, or null when unknown. */

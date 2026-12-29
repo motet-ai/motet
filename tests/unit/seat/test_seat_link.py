@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-24
+Last Modified: 2026-12-26
 
 Description:
     The link layer the linked seat roles share: the proof first (TLS 1.3
@@ -36,6 +36,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import re
@@ -45,6 +46,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -279,15 +281,20 @@ class _QueueServer(link_mod.LinkServer):
         super().__init__(port=0, log=lambda _line: None)
         self.order: List[int] = []
         self.release = asyncio.Event()
+        self.turn = asyncio.Lock()
 
     async def dispatch(self, kind, header, reader, writer) -> None:
         await reader.readline()  # the request's body, read before the turn
-        if not await self.take_turn(writer):
+        if await self.await_turn(writer, self.turn) != "held":
             return
-        self.order.append(header["n"])
-        if header.get("hold"):
-            await self.release.wait()
-        await link_mod.answer(writer, {"type": "ok", "n": header["n"]})
+        try:
+            self.running(writer)
+            self.order.append(header["n"])
+            if header.get("hold"):
+                await self.release.wait()
+            await link_mod.answer(writer, {"type": "ok", "n": header["n"]})
+        finally:
+            self.turn.release()
 
 
 async def _open(port: int, header: Dict[str, Any]):
@@ -329,13 +336,13 @@ async def test_a_queue_role_admits_waiting_owners_in_arrival_order(monkeypatch) 
         for _r, w in (first, second, third):
             w.close()
         await asyncio.sleep(0.05)
-        assert server.link is None and not server._slot.locked()
+        assert not server.turn.locked()
     finally:
         server.server.close()
 
 
 @pytest.mark.asyncio
-async def test_a_queue_role_frees_the_slot_for_an_owner_that_went_and_quiesce_closes_waiters(monkeypatch) -> None:
+async def test_a_queue_role_frees_the_turn_for_an_owner_that_went_and_quiesce_closes_waiters(monkeypatch) -> None:
     monkeypatch.setattr(link_mod, "LINK_WAIT_NOTICE_S", 0.05)
     server = _QueueServer()
     await server.listen()
@@ -351,7 +358,7 @@ async def test_a_queue_role_frees_the_slot_for_an_owner_that_went_and_quiesce_cl
         assert (await _lines_until_answer(holder[0]))[-1] == {"type": "ok", "n": 1}
         holder[1].close()
         await asyncio.sleep(0.1)
-        assert server.order == [1] and not server._slot.locked()
+        assert server.order == [1] and not server.turn.locked()
         # A waiter at quiesce is closed with the link, and never runs.
         server.release.clear()
         held = await _open(port, {"type": "x", "n": 3, "hold": True})
@@ -708,7 +715,9 @@ def test_the_golden_cycle_binds_on_wake_and_flushes_before_the_quiesce_marker(mo
     monkeypatch.setattr(entry, "_poll_json", _poll)
     monkeypatch.setattr(entry, "_mark", lambda line, **_: events.append(("mark", line)))
     monkeypatch.setattr(entry, "_log", lambda line: events.append(("log", line)))
-    monkeypatch.setattr(entry, "_arm_hibernate", lambda event, loop: loop.call_soon(event.set))
+    armed: List[bool] = []
+    monkeypatch.setattr(entry, "_arm_hibernate",
+                        lambda event, loop, *, sync_first: (armed.append(sync_first), loop.call_soon(event.set), {})[-1])
     monkeypatch.setattr(entry, "flush_guest_tcp", lambda: events.append(("flush",)))
     monkeypatch.setattr(entry, "_guest_mem_summary", lambda: "cached_mib=12 memfree_mib=34")
     # The run's usage is read from /proc and the cgroup, which only Linux has: fixed here on every host.
@@ -730,6 +739,130 @@ def test_the_golden_cycle_binds_on_wake_and_flushes_before_the_quiesce_marker(mo
         ("mark", " ".join(p for p in (role.quiesce_marker, suffix, "cached_mib=12 memfree_mib=34 peak_mib=56 oom_kills=0") if p)),
         ("poll", waiting),
     ]
+    assert armed == [role.has_volume]  # a volume seat syncs as soon as the request is seen
+
+
+@pytest.mark.parametrize("sync_first,order", [(True, ["sync", "quiesce_begins"]), (False, ["quiesce_begins"])])
+def test_the_hibernate_watcher_syncs_before_the_quiesce_it_starts(monkeypatch, sync_first, order) -> None:
+    """A quiesce that stalls never reaches its own sync, and the host then ends the VM: the watcher's thread syncs
+    first, so what was written before the request is on the volume."""
+    events: List[str] = []
+    seen = threading.Event()
+
+    class _Loop:
+        def call_soon_threadsafe(self, set_event) -> None:
+            events.append("quiesce_begins")
+            seen.set()
+
+    monkeypatch.setattr(entry.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(b'{"hibernate": true}'))
+    monkeypatch.setattr(entry.os, "sync", lambda: events.append("sync"))
+    monkeypatch.setattr(entry, "_log", lambda line: None)
+    entry._arm_hibernate(SimpleNamespace(set=lambda: None), _Loop(), sync_first=sync_first)
+    assert seen.wait(5.0)
+    assert events == order
+
+
+@pytest.fixture()
+def slot_server(tmp_path, monkeypatch):
+    """The slot's real server over a slot directory, which the guest's polls and markers go to; the directory."""
+    from functools import partial
+
+    monkeypatch.syspath_prepend(str(ROOT / "hosting" / "firecracker" / "src"))
+    from motet_firecracker.identity_server import IdentityHTTPServer, _QuietHandler
+
+    with IdentityHTTPServer(("127.0.0.1", 0), partial(_QuietHandler, directory=str(tmp_path))) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        monkeypatch.setattr(entry, "RESUME_URL", f"{base}/resume.json")
+        monkeypatch.setattr(entry, "HIBERNATE_URL", f"{base}/hibernate.json")
+        monkeypatch.setattr(entry, "MARKER_URL", f"{base}/marker")
+        monkeypatch.setattr(entry, "HIBERNATE_POLL_S", 0.02)
+        yield tmp_path
+        server.shutdown()
+
+
+def _serve_file(slot_dir, name: str, payload: Dict[str, Any]) -> None:
+    tmp = slot_dir / f"{name}.tmp"
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(slot_dir / name)
+
+
+def _markers(slot_dir, needle: str) -> List[str]:
+    path = slot_dir / "markers.log"
+    return [line for line in path.read_text().splitlines() if needle in line] if path.exists() else []
+
+
+def _until(check, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if check():
+            return True
+        time.sleep(0.01)
+    return bool(check())
+
+
+@pytest.mark.parametrize("role,answers", [(WORKSPACE, True), (MCP_SERVER, False)])
+def test_a_guest_left_quiesced_by_a_failed_hibernate_answers_the_hosts_next_request(
+        slot_server, monkeypatch, role, answers) -> None:
+    """The host quiesced this guest, could not write its memory file and now stops it: a new ``hibernate.json`` and a
+    wait for the marker. A volume seat syncs and marks again, once per request; the request it already answered, still
+    served, is not a new one. A seat with no volume has nothing to write."""
+    lives: List[str] = []
+    quiesces: List[str] = []
+    synced: List[int] = []
+    ended: List[BaseException] = []
+
+    class _Server:
+        secret = ""
+
+        async def listen(self):
+            lives.append(self.secret)
+            if self.secret == "life-2":
+                raise _Stop()
+
+        async def quiesce(self):
+            quiesces.append(self.secret)
+            return "processes=1"
+
+    monkeypatch.setattr(entry, "_log", lambda line: None)
+    monkeypatch.setattr(entry, "flush_guest_tcp", lambda: None)
+    monkeypatch.setattr(entry, "drop_page_cache_for_snapshot", lambda: None)
+    monkeypatch.setattr(entry, "_quiesce_summary", lambda: "")
+    monkeypatch.setattr(entry, "_apply_wall_clock", lambda payload, *, source: None)
+    monkeypatch.setattr(entry, "_apply_lifecycle_stamps", lambda payload: None)
+    monkeypatch.setattr(entry.os, "sync", lambda: synced.append(len(_markers(slot_server, role.quiesce_marker))))
+
+    def _guest() -> None:
+        try:
+            entry.run_golden_cycle(_Server(), role, {"seat_id": "s"})
+        except _Stop as exc:
+            ended.append(exc)
+
+    _serve_file(slot_server, "resume.json", {"link_secret": "life-1", "seat_id": "s"})
+    guest = threading.Thread(target=_guest, daemon=True)
+    guest.start()
+    assert _until(lambda: lives == ["life-1"])
+    (slot_server / "resume.json").unlink()
+    _serve_file(slot_server, "hibernate.json", {"hibernate": True, "unix_time": 1.0})
+    assert _until(lambda: len(_markers(slot_server, role.quiesce_marker)) == 1)
+    time.sleep(0.2)
+    assert len(_markers(slot_server, role.quiesce_marker)) == 1  # the same request, still served
+
+    _serve_file(slot_server, "hibernate.json", {"hibernate": True, "unix_time": 2.0})
+    if answers:
+        assert _until(lambda: len(_markers(slot_server, role.quiesce_marker)) == 2)
+        assert synced == [0, 1]  # its disks first, each time, then the marker
+        assert _markers(slot_server, role.quiesce_marker)[1].endswith("processes=1")
+    time.sleep(0.2)
+    assert len(_markers(slot_server, role.quiesce_marker)) == (2 if answers else 1)
+    assert quiesces == ["life-1"]
+
+    # A wake ends the watch: the next life's request is that life's own.
+    (slot_server / "hibernate.json").unlink()
+    _serve_file(slot_server, "resume.json", {"link_secret": "life-2", "seat_id": "s"})
+    guest.join(5.0)
+    assert not guest.is_alive() and len(ended) == 1 and lives == ["life-1", "life-2"]
+    assert _until(lambda: not [t for t in threading.enumerate() if t.name == "fc-hibernate-again"])
 
 
 def test_a_lifes_markers_are_signed_under_its_marker_key_and_the_host_checks_the_same_formula(monkeypatch) -> None:
@@ -792,7 +925,7 @@ def test_the_golden_cycle_takes_each_lifes_marker_key_from_its_wake_payload(monk
     monkeypatch.setattr(entry, "_poll_json", _poll)
     monkeypatch.setattr(entry, "_mark", lambda line, **_: None)
     monkeypatch.setattr(entry, "_log", lambda line: None)
-    monkeypatch.setattr(entry, "_arm_hibernate", lambda event, loop: loop.call_soon(event.set))
+    monkeypatch.setattr(entry, "_arm_hibernate", lambda event, loop, **_: loop.call_soon(event.set) and {})
     monkeypatch.setattr(entry, "flush_guest_tcp", lambda: None)
     monkeypatch.setattr(entry, "_quiesce_summary", lambda: "")
     monkeypatch.setattr(entry, "_apply_wall_clock", lambda payload, *, source: None)
@@ -831,7 +964,7 @@ def test_a_restored_life_resets_outbound_tcp_before_the_owner_attaches(monkeypat
     monkeypatch.setattr(entry, "_poll_json", _poll)
     monkeypatch.setattr(entry, "_mark", lambda line, **_: None)
     monkeypatch.setattr(entry, "_log", lambda line: events.append(("log", line.split()[0])))
-    monkeypatch.setattr(entry, "_arm_hibernate", lambda event, loop: loop.call_soon(event.set))
+    monkeypatch.setattr(entry, "_arm_hibernate", lambda event, loop, **_: loop.call_soon(event.set) and {})
     monkeypatch.setattr(entry, "flush_guest_tcp", lambda: events.append(("flush",)))
     monkeypatch.setattr(entry, "_guest_mem_summary", lambda: "")
     monkeypatch.setattr(entry, "drop_page_cache_for_snapshot", lambda: None)
@@ -872,7 +1005,7 @@ def test_every_life_of_a_linked_role_takes_the_lifecycle_stamps_and_the_hosts_cl
     monkeypatch.setattr(entry, "_poll_json", _poll)
     monkeypatch.setattr(entry, "_mark", lambda line, **_: None)
     monkeypatch.setattr(entry, "_log", lambda line: None)
-    monkeypatch.setattr(entry, "_arm_hibernate", lambda event, loop: loop.call_soon(event.set))
+    monkeypatch.setattr(entry, "_arm_hibernate", lambda event, loop, **_: loop.call_soon(event.set) and {})
     monkeypatch.setattr(entry, "flush_guest_tcp", lambda: None)
     monkeypatch.setattr(entry, "_guest_mem_summary", lambda: "")
     monkeypatch.setattr(entry, "drop_page_cache_for_snapshot", lambda: None)

@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-25
 
 Description:
     Main server entry point for the Motet distributed framework.
@@ -41,6 +41,14 @@ Notes:
       ``MOTET_VAULT_RECORD_PORT`` (default 8010; 0 turns it off; never with
       ``--reload``). Compose does not publish that port. The public server
       owns signal handling; the internal one stops when it does.
+    - A stop (SIGTERM) takes a few seconds at most. The server takes no new
+      request from that moment, so where nothing else serves a slow stop is
+      time without an API:
+      requests under way get ``STOP_GRACE_SECONDS``, then every open stream
+      is closed, and the process exits without joining its worker threads
+      (``_exit_now``), some of which wait minutes for a turn's result. The
+      work itself runs on the seats and goes on; a client reattaches to its
+      turn's stream (``GET /api/v1/tasks/{task_id}/events``).
 """
 
 from __future__ import annotations
@@ -48,13 +56,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import logging
 import os
 import sys
-from typing import Iterator
+from typing import Iterator, NoReturn
 
 import uvicorn
 
 from motet.core.utils.env import env_int
+
+
+# How long a stopping server lets the requests under way finish. Open streams never finish by themselves
+# (a chat reply, a page's event stream), and nothing new is served meanwhile. It must stay well under the
+# container's stop timeout (Docker's default, 10 s), which would otherwise be the length of every stop.
+STOP_GRACE_SECONDS = 3
 
 
 class _InternalServer(uvicorn.Server):
@@ -73,9 +88,11 @@ def internal_port() -> int:
 
 async def serve_public_and_internal(host: str, port: int, record_port: int) -> None:
     """The public app on ``port`` and the internal app on ``record_port``, one event loop."""
-    public = uvicorn.Server(uvicorn.Config("motet.interfaces.http:app", host=host, port=port, log_level="info"))
+    public = uvicorn.Server(uvicorn.Config("motet.interfaces.http:app", host=host, port=port, log_level="info",
+                                           timeout_graceful_shutdown=STOP_GRACE_SECONDS))
     internal = _InternalServer(
-        uvicorn.Config("motet.interfaces.internal_http:app", host=host, port=record_port, log_level="info")
+        uvicorn.Config("motet.interfaces.internal_http:app", host=host, port=record_port, log_level="info",
+                       timeout_graceful_shutdown=STOP_GRACE_SECONDS)
     )
     internal_task = asyncio.create_task(internal.serve())
     try:
@@ -83,6 +100,25 @@ async def serve_public_and_internal(host: str, port: int, record_port: int) -> N
     finally:
         internal.should_exit = True
         await internal_task
+
+
+def _exit_now(code: int = 0) -> NoReturn:
+    """End the process without joining its threads.
+
+    ``asyncio.run`` and the interpreter both join the thread pools on the
+    way out, and a thread that waits for a turn's result can hold them for
+    minutes. Both servers have stopped and closed what they had open.
+    """
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+async def _serve_then_exit(host: str, port: int, record_port: int) -> None:
+    """Serve until told to stop, then leave at once; a server that failed raises as usual."""
+    await serve_public_and_internal(host, port, record_port)
+    _exit_now()
 
 
 def main() -> None:
@@ -105,7 +141,7 @@ def main() -> None:
 
     record_port = internal_port()
     if record_port and not args.reload:
-        asyncio.run(serve_public_and_internal(args.host, args.port, record_port))
+        asyncio.run(_serve_then_exit(args.host, args.port, record_port))
         return
 
     uvicorn.run(
@@ -114,6 +150,7 @@ def main() -> None:
         port=args.port,
         reload=args.reload,
         log_level="info",
+        timeout_graceful_shutdown=STOP_GRACE_SECONDS,
     )
 
 

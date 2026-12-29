@@ -21,7 +21,7 @@ Conversation-related helpers: canonical transcript codec, rendering, replay, sto
  - **`last_user_message(messages)`** — Last `role=user` message, or None.
 - **`transcript_codec`** — Serialize/deserialize canonical `TranscriptItem` lists; build transcript for one turn.
  - **`serialize_transcript_items`** / **`deserialize_transcript_items`** — Persist in `MemoryItem.metadata`.
- - **`build_transcript_items_for_turn(..., agent_id=..., pending_action=..., assistant_metadata=...)`** — Used by storage; sets `Message.agent_id` on the final assistant message, copies `assistant_metadata` (state the next turn reads, such as `active_skill_ids`) onto its metadata, and, when provided, sets `metadata["pending_action"]`.
+ - **`build_transcript_items_for_turn(..., agent_id=..., pending_action=..., assistant_metadata=...)`** — Used by storage; sets `Message.agent_id` on the final assistant message, copies `assistant_metadata` (state the next turn reads, such as `active_skill_ids`) onto its metadata, and, when provided, sets `metadata["pending_action"]`. A short tool result is kept whole in its item; a longer one is its preview with a `note` that says it is cut and how to get the rest. `ran` (a sub-agent's reply) stores a loop's own replies that called tools and their results instead.
  - **`transcript_rendering`** — Render canonical `TranscriptItem` list to canonical `Message` list (`tool_calls_canonical`).
  - **`render_transcript_items_to_messages(items, provider_name=..., turn_agent_id=...)`** — Used at replay time; applies turn-level **agent_id** to rebuilt assistant tool-call messages.
 - **`transcript_replay`** — Replay canonical `conversation_transcript` memories into `Message` lists.

@@ -172,16 +172,22 @@ another agent handed over, cannot use `wait: false`.
 A finished sub-agent can be given more work with `core.ask_agent`
 (`conversation_id`, `message`, `wait`), from the conversation that started it.
 It runs again in its own conversation with its task, its earlier replies and
-its earlier tool calls (each result as a short preview, as in any chat's later
-turns), and with the tools its spawn gave it, less any the asking turn may no
-longer hand on. A turn makes at most 8 asks.
+its earlier tool calls with their results in full, and with the tools its spawn
+gave it, less any the asking turn may no longer hand on. When those results no
+longer fit its history, the oldest large ones become short notes that name a
+saved copy. The results are as they were when it read them. Its brief tells it to
+call the tool again before it states something that can change, but a small model
+may still answer from the old result, so ask for a fresh look when that matters.
+A turn a person starts in the sub-agent's own chat keeps only a short preview of
+each longer result, as any chat does.
+A turn makes at most 8 asks.
 
 The same tool asks the agent of another of the person's conversations in the
 project. That ask is a chat turn there, under that conversation's agent, not a
 sub-agent. It runs at once when the person's message mentioned the conversation,
 and otherwise once they confirm it ([Chat Explorer](./chat-explorer.md#ask-another-chat)).
 
-Sub-agents share a short worker brief for their mode (caged: stay on the listed tools; discovery: search if needed; the round limit, and that the turn also stops at its cost or prompt-token limit) so they do not inherit the parent assistant prompt. The loop itself tells any agent — parent or child — when it is on its last two rounds, so the model can write up instead of fetching once more. If a rail still fires, the loop asks for one tools-off write-up so a budget stop can return findings instead of silence. Repeating a web fetch or search with the same arguments while the last result is still fresh returns a short cached notice instead of hitting the network again. A successful fan-out comes back as each child's full write-up (status, stop reason, and the text it returned) so you can synthesize immediately. Repeating a child's exact same web fetch or search this turn is refused and pointed back at that observation — the parent does not have the child's page text.
+Sub-agents share a short worker brief for their mode (caged: stay on the listed tools; discovery: search if needed; the round limit, that the turn also stops at its cost or prompt-token limit, and that earlier tool results are not refreshed) so they do not inherit the parent assistant prompt. The loop itself tells any agent — parent or child — when it is on its last two rounds, so the model can write up instead of fetching once more. If a rail still fires, the loop asks for one tools-off write-up so a budget stop can return findings instead of silence. Repeating a web fetch or search with the same arguments while the last result is still fresh returns a short cached notice instead of hitting the network again. A successful fan-out comes back as each child's full write-up (status, stop reason, and the text it returned) so you can synthesize immediately. Repeating a child's exact same web fetch or search this turn is refused and pointed back at that observation — the parent does not have the child's page text.
 
 `core.agent_loop` is reused for those sub-agents; only `agent_id`, `input`,
 tools, and stream options change. The top-level chat turn does **not** go

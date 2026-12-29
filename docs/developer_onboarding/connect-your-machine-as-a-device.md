@@ -7,6 +7,16 @@ For anyone who wants their agents to work with files, programs or the clipboard 
 - The device runtime: `pip install motet-device` (it brings `motet`)
 - CLI auth for the deployment's API (`motet auth login`), and a default API base URL if you use one (`motet setup set`)
 
+## Connect in one command
+
+```bash
+motet device connect
+```
+
+It signs you in if you are not (the browser opens), asks what to share (your clipboard, a folder, whether programs may run there), registers this machine and starts the device runtime. It ends by saying whether the device is connected. To skip the questions, say what to share: `motet device connect --clipboard --share ~/projects/foo --exec`. Add `--at-login` to have it start each time you log in. Run it again at any time: it applies the options you pass and starts the device if it is not running.
+
+The sections below are the same steps one at a time, with every option.
+
 ## Register the machine
 
 Register the machine, sharing what agents may use:
@@ -27,13 +37,17 @@ The local stack hands a device its relay at `localhost:6393`, with the certifica
 motet device start
 ```
 
-Your agents now see the device tools you turned on (a turn offers a device tool only while a device of yours that offers it is connected).
+It waits a few seconds and says whether the device is connected, or why not (a certificate the device cannot verify, a relay it cannot reach). `motet device status` says the same at any time, and so does Chat Explorer: the laptop icon in its header has a green dot while a device of yours is connected, and lists your devices and what each shares.
+
+**Start at login.** `motet device start --at-login` also starts the device each time you log in and starts it again if it ends any way but a stop: a launchd agent on macOS (`~/Library/LaunchAgents/dev.motet.device.<profile>.plist`), a systemd user unit on Linux (`~/.config/systemd/user/motet-device-<profile>.service`). `motet device stop` and `motet device revoke` take it back out, so a device you stop stays stopped. Started at login, a program sees the `PATH` and `LANG` of the shell you ran `--at-login` in; any other variable you pass with `--exec-env` is not set there.
+
+Your agents now see the device tools you turned on (a turn offers a device tool only while a device of yours that offers it is connected). While it is connected, each turn of yours tells the agent that your device is there and which tools it offers, so asking "what is on my clipboard?" is enough. With no device connected, an agent that looks for a device tool is told why it cannot run and can tell you how to connect one.
 
 Each time the device connects, the relay hands it a new token, which it keeps in its home (`device.json`); the one before stops working. A device that has not connected for 30 days is revoked at its next try, and so is a device whose old token is used again (a copy of it): run `motet device register` again.
 
 ## Change what is shared
 
-Change what is shared, and restart to apply:
+Change what is shared. A running device restarts so the change applies at once; calls it is running end (`--no-restart` leaves the change for the next start):
 
 ```bash
 motet device configure --share ~/notes --unshare ~/projects/foo --no-exec
@@ -41,7 +55,6 @@ motet device configure --exec-env JAVA_HOME --drop-exec-env GOPATH
 motet device configure --exec-read ~/.cargo --drop-exec-read ~/.nvm
 motet device configure --exec-network-host github.com --drop-exec-network-host registry.npmjs.org
 motet device configure --exec-deny 'rm -rf *' --exec-escalation
-motet device stop && motet device start
 ```
 
 ## What asks you first
@@ -51,9 +64,9 @@ Inside the sandbox a command runs without asking you, unless a rule says otherwi
 ## Operate and debug
 
 ```bash
-motet device status
+motet device status          # running? connected? the last error if not; what it shares
 motet device logs --follow
-motet device stop
+motet device stop            # also takes it out of login
 ```
 
 Other commands:
@@ -88,10 +101,10 @@ motet local logs device-relay
 
 **Solutions**:
 
-1. **No device tools in the turn**: start the runtime (`motet device start`) and check you are signed in as the same person the conversation runs for; another person's device never takes your calls. A device that has stopped pinging drops out of the list after about two minutes.
-2. **One tool missing, others present**: nothing is shared until you turn it on. Use `motet device configure` (`--share <folder>`, `--exec`, `--clipboard`, `--processes`), then `motet device stop && motet device start`; settings apply on restart.
+1. **No device tools in the turn**: `motet device status` says whether the runtime is running and connected, and the error when it is not. Start it (`motet device start`) and check you are signed in as the same person the conversation runs for; another person's device never takes your calls. A device that has stopped pinging drops out of the list after about two minutes.
+2. **One tool missing, others present**: nothing is shared until you turn it on. Use `motet device configure` (`--share <folder>`, `--exec`, `--clipboard`, `--processes`); the running device restarts with the change.
 3. **Register answers 503**: the stack has no public device relay address (`MOTET_DEVICE_RELAY_PUBLIC_ADDRESS`). The local stack sets `localhost:6393`; on a deployed stack the deployer writes it.
-4. **Runtime cannot connect locally**: the relay's certificate comes from the CA `motet local up` makes (`tls/device-relay-ca.crt`). If the stack's `tls/` material was recreated after you registered, register the device again.
+4. **Runtime cannot connect locally**: the relay's certificate comes from the CA `motet local up` makes (`tls/device-relay-ca.crt`). It lasts a year; `motet local up` makes it again when it has expired or is within 7 days of expiring, or when a device could not verify the relay with it, and says so. After that, or if the stack's `tls/` material was recreated after you registered, restart the relay (`motet local restart device-relay`) and register the device again. A log line `device_link_failed` with `CERTIFICATE_VERIFY_FAILED` (`motet device logs`) is this case.
 5. **First call after a quiet period is slow**: the broker seat was parked and woke for the call; the call waits up to 20 s for your device to link again, never past its deadline.
 6. **`Busy`**: the device is already running as many calls as it said it takes; retry when one finishes.
 7. **A file or program call is refused on the device**: the path is outside a shared folder, or running programs is off. Share the folder or turn on `--exec`.
@@ -105,7 +118,8 @@ motet local logs device-relay
 
 ## The limits
 
-- Nothing is shared until you turn it on, and a changed setting applies when the device runtime restarts.
+- Nothing is shared until you turn it on. A changed setting restarts the device runtime, which ends the calls it is running.
+- A device you did not start with `--at-login` stops when the machine restarts or you log out. Windows has no start at login.
 - A turn offers a device tool only while a device of the person the turn runs for is connected and offers it. Another person's device never takes your calls.
 - Writes outside a shared folder are refused by design.
 - Loopback and private addresses stay refused even when listed, unless you pass `--exec-network-local`.

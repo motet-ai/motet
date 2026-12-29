@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-08
+Last Modified: 2026-12-28
 
 Description:
     Connect this machine to your organization as a device: its agents can
@@ -28,9 +28,12 @@ Dependencies:
     - motet_sdk.cli._output: --json and the failure contract
 
 Usage:
+    motet device connect                      # sign in if needed, ask what to share, register and start
+    motet device connect --clipboard --share ~/projects --at-login
     motet device register --name my-mac --share ~/projects --exec
     motet device start
-    motet device status
+    motet device start --at-login             # and at every login from now on
+    motet device status                       # running? connected? the last error if not
     motet device configure --share ~/notes --clipboard
     motet device configure --exec-env GOPATH
     motet device configure --exec-read ~/.pyenv --exec-read ~/.gitconfig
@@ -42,6 +45,19 @@ Usage:
 Notes:
     - Everything is off until turned on: no folder is shared, no command
       runs, the clipboard and processes are not reachable.
+    - ``connect`` is ``auth login`` (when no sign-in is stored, or the
+      stored one has ended), ``register`` and ``start`` in one command; in
+      a terminal with no sharing option it asks what to share. On a
+      registered device it applies the sharing options given and starts the
+      runtime if it is not running.
+    - ``start`` waits ``LINK_WAIT_SECONDS`` for the runtime to say whether
+      its link is up (``link.json`` in the device home) and prints that;
+      ``status`` shows it too, with the last error while the device cannot
+      connect. ``--at-login`` hands the runtime to the person's service
+      manager (``device_service``); ``stop`` and ``revoke`` take it back
+      out, so a stopped device stays stopped.
+    - ``configure`` restarts a running device so the change applies at once
+      (``--no-restart`` leaves it for later); calls in progress end.
     - Each profile (``--profile``, default ``default``) is one device with
       its own home under ``~/.motet/devices/``.
     - ``--exec``, ``--clipboard`` and ``--processes`` are the device home's
@@ -94,13 +110,20 @@ import click
 
 from ._api import api_request, api_url_option, normalize_base_url
 from ._auth import get_api_headers
-from ._output import emit_json, json_option
+from . import device_service as service
+from ._output import CliError, emit_json, json_option
 from motet_sdk.link import device_home as dh
 from motet_sdk.link.device_home import SWITCHES
 
 API_TIMEOUT_SECONDS = 30
 DEFAULT_PROFILE = "default"
 RUNTIME_MODULE = "motet_device"
+POLL_SECONDS = 0.2
+# How long start waits for the runtime to say its link is up or has failed, before it reports "connecting".
+LINK_WAIT_SECONDS = 15.0
+# How long a login item has to bring the runtime up, and a stopped runtime to exit.
+SERVICE_START_SECONDS = 15.0
+STOP_WAIT_SECONDS = 10.0
 # Folders and files commands often need that live in the home; offered when commands cannot read them.
 TOOLCHAIN_CANDIDATES = (
     "~/.gitconfig", "~/.config/git", "~/.pyenv", "~/.nvm", "~/.cargo", "~/.rustup", "~/.rbenv", "~/.asdf",
@@ -317,6 +340,29 @@ def device_group() -> None:
     """Connect this machine to your organization as a device your agents can use."""
 
 
+def _register(device_name: Optional[str], profile: str, config: Dict[str, Any], api_url: str) -> Any:
+    """Register this machine with the API and write the profile's home; the registration."""
+    home = _home(profile)
+    keys = dh.load_or_create_key(home / dh.KEY_FILE)
+    base = normalize_base_url(api_url)
+    name = device_name or platform.node() or "device"
+    response = api_request("POST", f"{base}/api/v1/devices/register", headers=get_api_headers(),
+                           json={"device_name": name, "public_key": keys.public_b64()},
+                           timeout=API_TIMEOUT_SECONDS).json()
+    if response.get("relay_ca_pem"):
+        (home / dh.RELAY_CA_FILE).write_text(str(response["relay_ca_pem"]), encoding="utf-8")
+    registration = dh.DeviceRegistration(
+        api_url=base, device_id=response["device_id"], device_token=response["device_token"], device_name=name,
+        principal_id=response["principal_id"], tenant_id=response["tenant_id"],
+        relay_address=response["relay_address"], broker_public_key=response["broker_public_key"],
+    )
+    dh.save_registration(home, registration)
+    _save_config(home, config)
+    click.echo(f"Registered {name!r} ({response['device_id']}) in {response['tenant_id']}; {_describe_config(config)}.")
+    _report(config)
+    return registration
+
+
 @device_group.command("register")
 @click.option("--name", "device_name", default=None, help="The device's name (default: this machine's host name).")
 @click.option("--profile", default=DEFAULT_PROFILE, show_default=True, help="Local device profile.")
@@ -330,40 +376,32 @@ def register_device(device_name: Optional[str], profile: str, share: Tuple[str, 
     if (home / dh.REGISTRATION_FILE).exists():
         raise click.ClickException(f"device profile {profile!r} is already registered; revoke it first, or use --profile")
     config = _apply(dh.load_config(home), share, (), max_calls, options)
-    keys = dh.load_or_create_key(home / dh.KEY_FILE)
-    base = normalize_base_url(api_url)
-    name = device_name or platform.node() or "device"
-    response = api_request("POST", f"{base}/api/v1/devices/register", headers=get_api_headers(),
-                           json={"device_name": name, "public_key": keys.public_b64()},
-                           timeout=API_TIMEOUT_SECONDS).json()
-    if response.get("relay_ca_pem"):
-        (home / dh.RELAY_CA_FILE).write_text(str(response["relay_ca_pem"]), encoding="utf-8")
-    dh.save_registration(home, dh.DeviceRegistration(
-        api_url=base, device_id=response["device_id"], device_token=response["device_token"], device_name=name,
-        principal_id=response["principal_id"], tenant_id=response["tenant_id"],
-        relay_address=response["relay_address"], broker_public_key=response["broker_public_key"],
-    ))
-    _save_config(home, config)
-    click.echo(f"Registered {name!r} ({response['device_id']}) in {response['tenant_id']}; {_describe_config(config)}.")
-    _report(config)
+    _register(device_name, profile, config, api_url)
     click.echo("Next: motet device start")
 
 
 @device_group.command("configure")
 @click.option("--profile", default=DEFAULT_PROFILE, show_default=True, help="Local device profile.")
+@click.option("--restart/--no-restart", "restart", default=True, show_default=True,
+              help="Restart a running device so the change applies now; calls it is running end.")
 @_dropping_options
 @_sharing_options
-def configure_device(profile: str, unshare: Tuple[str, ...], share: Tuple[str, ...], max_calls: Optional[int],
-                     **options: Any) -> None:
-    """Change what this device shares and turns on; restart it to apply."""
+def configure_device(profile: str, restart: bool, unshare: Tuple[str, ...], share: Tuple[str, ...],
+                     max_calls: Optional[int], **options: Any) -> None:
+    """Change what this device shares and turns on; a running device restarts to apply it."""
     _registration(profile)
     home = _home(profile)
     config = _apply(dh.load_config(home), share, unshare, max_calls, options)
     _save_config(home, config)
     click.echo(f"Device {profile!r} {_describe_config(config)}.")
     _report(config)
-    if _running_pid(profile):
+    if not _running_pid(profile):
+        return
+    if not restart:
         click.echo("Restart to apply: motet device stop && motet device start")
+        return
+    pid = _restart(profile)
+    click.echo(f"Restarted to apply it (pid {pid}): {_link_line(_wait_for_link(profile, pid))}.")
 
 
 def _running_pid(profile: str) -> Optional[int]:
@@ -376,20 +414,36 @@ def _running_pid(profile: str) -> Optional[int]:
         return None
 
 
-@device_group.command("start")
-@click.option("--profile", default=DEFAULT_PROFILE, show_default=True, help="Local device profile.")
-@click.option("--foreground", is_flag=True, default=False, help="Run in this terminal instead of the background.")
-def start_device(profile: str, foreground: bool) -> None:
-    """Start the device runtime, which links this machine to your organization's agents."""
-    registration = _registration(profile)
+def _runtime_argv(profile: str) -> List[str]:
     if importlib.util.find_spec(RUNTIME_MODULE) is None:
         raise click.ClickException("the device runtime is not installed: pip install motet-device")
+    return [sys.executable, "-m", RUNTIME_MODULE, "--home", str(_home(profile))]
+
+
+def _wait_until(done: Callable[[], Any], seconds: float) -> Any:
+    """``done()`` once it is truthy, asked every ``POLL_SECONDS`` for at most ``seconds``; its last answer."""
+    deadline = time.monotonic() + seconds
+    while True:
+        answer = done()
+        if answer or time.monotonic() >= deadline:
+            return answer
+        time.sleep(POLL_SECONDS)
+
+
+def _start(profile: str, *, at_login: bool) -> int:
+    """Start the profile's runtime in the background (through its login item when ``at_login``); its pid."""
+    argv = _runtime_argv(profile)
     home = _home(profile)
-    argv = [sys.executable, "-m", RUNTIME_MODULE, "--home", str(home)]
-    if foreground:
-        os.execv(sys.executable, argv)
-    if _running_pid(profile):
-        raise click.ClickException(f"device {profile!r} is already running (motet device status)")
+    if at_login:
+        if service.installed(profile):
+            service.restart(profile)
+        else:
+            service.install(profile, argv=argv, log=home / dh.LOG_FILE)
+        pid = _wait_until(lambda: _running_pid(profile), SERVICE_START_SECONDS)
+        if pid is None:
+            raise click.ClickException(f"the device runtime did not start from its login item "
+                                       f"({service.service_path(profile)}); see motet device logs --profile {profile}")
+        return int(pid)
     log = open(home / dh.LOG_FILE, "ab")
     process = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                start_new_session=True)
@@ -398,40 +452,231 @@ def start_device(profile: str, foreground: bool) -> None:
     if process.poll() is not None:
         raise click.ClickException(f"the device runtime exited at once (code {process.returncode}); "
                                    f"see motet device logs --profile {profile}")
-    click.echo(f"Started device {registration.device_name!r} (pid {process.pid}); logs: motet device logs")
+    return process.pid
+
+
+def _restart(profile: str) -> int:
+    """Start a running runtime again, the way it was started (its login item, or the background); the new pid."""
+    if not service.installed(profile):
+        _stop(profile)
+        return _start(profile, at_login=False)
+    old = _running_pid(profile)
+    service.restart(profile)
+
+    def fresh() -> Optional[int]:
+        pid = _running_pid(profile)
+        return pid if pid != old else None
+
+    pid = _wait_until(fresh, SERVICE_START_SECONDS)
+    if pid is None:
+        raise click.ClickException(f"the device runtime did not start again from its login item "
+                                   f"({service.service_path(profile)}); see motet device logs --profile {profile}")
+    return int(pid)
+
+
+def _stop(profile: str) -> Tuple[Optional[int], bool]:
+    """Stop the profile's runtime and take it out of login; (the pid it had, whether a login item was removed)."""
+    pid = _running_pid(profile)
+    removed = service.remove(profile)
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass  # its login item's removal ended it already
+        _wait_until(lambda: _running_pid(profile) != pid, STOP_WAIT_SECONDS)
+    (_home(profile) / dh.PID_FILE).unlink(missing_ok=True)
+    return pid, removed
+
+
+def _wait_for_link(profile: str, pid: int) -> Optional[Dict[str, Any]]:
+    """What the started runtime says about its link once it is up or has failed, waiting ``LINK_WAIT_SECONDS``."""
+    home = _home(profile)
+
+    def settled() -> Optional[Dict[str, Any]]:
+        state = dh.load_link_state(home, pid)
+        return state if state and state["state"] != dh.LINK_CONNECTING else None
+
+    return _wait_until(settled, LINK_WAIT_SECONDS) or dh.load_link_state(home, pid)
+
+
+def _link_line(link: Optional[Dict[str, Any]]) -> str:
+    """The runtime's link in words a person acts on."""
+    if link is None or link["state"] == dh.LINK_CONNECTING:
+        return "connecting (motet device status)"
+    if link["state"] in dh.LINK_UP_STATES:
+        return "connected; your agents can use it"
+    if link["state"] == dh.LINK_REFUSED:
+        return f"refused: {link.get('error')}. Update it: pip install -U motet-device"
+    return f"not connected: {link.get('error')}. It keeps trying (motet device logs)"
+
+
+@device_group.command("start")
+@click.option("--profile", default=DEFAULT_PROFILE, show_default=True, help="Local device profile.")
+@click.option("--foreground", is_flag=True, default=False, help="Run in this terminal instead of the background.")
+@click.option("--at-login", is_flag=True, default=False,
+              help="Also start it each time you log in, and again if it crashes (macOS, Linux); "
+                   "motet device stop turns that off.")
+def start_device(profile: str, foreground: bool, at_login: bool) -> None:
+    """Start the device runtime, which links this machine to your organization's agents."""
+    registration = _registration(profile)
+    argv = _runtime_argv(profile)
+    if foreground:
+        if at_login:
+            raise click.ClickException("--foreground and --at-login cannot be used together")
+        os.execv(sys.executable, argv)
+    was_at_login = service.installed(profile)
+    if _running_pid(profile):
+        if not at_login or was_at_login:
+            raise click.ClickException(f"device {profile!r} is already running (motet device status)")
+        _stop(profile)  # running from a terminal: hand it to the login item
+    pid = _start(profile, at_login=at_login or was_at_login)
+    click.echo(f"Started device {registration.device_name!r} (pid {pid}): {_link_line(_wait_for_link(profile, pid))}.")
+    if at_login or was_at_login:
+        click.echo(f"It starts each time you log in ({service.service_path(profile)}).")
+        _login_env_note(dh.load_config(_home(profile)))
+
+
+def _login_env_note(config: Dict[str, Any]) -> None:
+    names = config.get("exec_env") or []
+    if names:
+        click.echo(f"Note: started at login, commands see {', '.join(service.CARRIED_ENV)} from this shell but not "
+                   f"{', '.join(names)}: those are set only when you start the device from a terminal.")
 
 
 @device_group.command("stop")
 @click.option("--profile", default=DEFAULT_PROFILE, show_default=True, help="Local device profile.")
 def stop_device(profile: str) -> None:
-    """Stop the device runtime; your agents stop reaching this machine."""
-    pid = _running_pid(profile)
+    """Stop the device runtime; your agents stop reaching this machine. It no longer starts at login."""
+    pid, removed = _stop(profile)
     if pid is None:
         click.echo(f"Device {profile!r} is not running.")
-        return
-    os.kill(pid, signal.SIGTERM)
-    (_home(profile) / dh.PID_FILE).unlink(missing_ok=True)
-    click.echo(f"Stopped device {profile!r} (pid {pid}).")
+    else:
+        click.echo(f"Stopped device {profile!r} (pid {pid}).")
+    if removed:
+        click.echo("It no longer starts at login (motet device start --at-login turns that back on).")
 
 
 @device_group.command("status")
 @click.option("--profile", default=DEFAULT_PROFILE, show_default=True, help="Local device profile.")
 @json_option()
 def device_status(profile: str, as_json: bool) -> None:
-    """Show this device's registration, what it shares and whether it runs."""
+    """Show this device's registration, what it shares, whether it runs and whether it is connected."""
     registration = _registration(profile)
     config = dh.load_config(_home(profile))
     pid = _running_pid(profile)
+    link = dh.load_link_state(_home(profile), pid)
+    at_login = service.installed(profile)
     status = {"profile": profile, "device_id": registration.device_id, "device_name": registration.device_name,
               "tenant_id": registration.tenant_id, "relay_address": registration.relay_address,
-              "running": pid is not None, "pid": pid, "config": config,
+              "running": pid is not None, "pid": pid, "link": link, "at_login": at_login, "config": config,
               "warnings": dh.exec_warnings(config, platform.system())}
     if as_json:
         emit_json(status)
         return
-    click.echo(f"{registration.device_name} ({registration.device_id}) in {registration.tenant_id}: "
-               f"{'running, pid ' + str(pid) if pid else 'not running'}; {_describe_config(config)}")
+    running = f"running, pid {pid}, {_link_line(link)}" if pid else "not running (motet device start)"
+    click.echo(f"{registration.device_name} ({registration.device_id}) in {registration.tenant_id}: {running}; "
+               f"{'starts at login; ' if at_login else ''}{_describe_config(config)}")
     _report(config, offer=False)
+
+
+def _asked_config(config: Dict[str, Any]) -> Dict[str, Any]:
+    """``config`` with what the person answers they want to share (``motet device connect`` in a terminal)."""
+    click.echo("Nothing on this machine is shared until you say so. You can change any of this later with "
+               "motet device configure.")
+    config = dict(config)
+    config["clipboard"] = click.confirm("Let your agents read and write your clipboard?", default=False)
+    folder = click.prompt("A folder to share with them (leave empty for none)", default="", show_default=False).strip()
+    if folder:
+        config["folders"] = _merged(config.get("folders", []), _folders((folder,)), ())
+        config["exec"] = click.confirm("Let them run commands in that folder (in a sandbox, no network)?",
+                                       default=False)
+        config["processes"] = click.confirm("Let them list and stop processes that run from that folder?",
+                                            default=False)
+    return config
+
+
+def _options_given(share: Tuple[str, ...], max_calls: Optional[int], options: Dict[str, Any]) -> bool:
+    return bool(share) or max_calls is not None or any(value not in (None, ()) for value in options.values())
+
+
+@device_group.command("connect")
+@click.option("--name", "device_name", default=None, help="The device's name (default: this machine's host name).")
+@click.option("--profile", default=DEFAULT_PROFILE, show_default=True, help="Local device profile.")
+@click.option("--at-login", is_flag=True, default=False,
+              help="Also start it each time you log in, and again if it crashes (macOS, Linux).")
+@_sharing_options
+@api_url_option()
+@click.pass_context
+def connect_device(ctx: click.Context, device_name: Optional[str], profile: str, at_login: bool,
+                   share: Tuple[str, ...], max_calls: Optional[int], api_url: str, **options: Any) -> None:
+    """Connect this machine in one step: sign in if needed, register it, and start it.
+
+    In a terminal, with no sharing option given, it asks what to share. Run it again at any time: it changes
+    what a registered device shares when you pass options, and starts it when it is not running.
+    """
+    _require_link()
+    _runtime_argv(profile)
+    home = _home(profile)
+    given = _options_given(share, max_calls, options)
+    changed = False
+    if not (home / dh.REGISTRATION_FILE).exists():
+        _sign_in_if_needed(ctx, api_url)
+        config = _apply(dh.load_config(home), share, (), max_calls, options)
+        if not given and sys.stdin.isatty():
+            config = _asked_config(config)
+        try:
+            _register(device_name, profile, config, api_url)
+        except CliError as exc:
+            if exc.kind != "auth":
+                raise
+            _sign_in(ctx, api_url)  # the stored sign-in has ended
+            _register(device_name, profile, config, api_url)
+    elif given:
+        config = _apply(dh.load_config(home), share, (), max_calls, options)
+        changed = config != dh.load_config(home)
+        _save_config(home, config)
+        click.echo(f"Device {profile!r} {_describe_config(config)}.")
+        _report(config)
+    registration = _registration(profile)
+    config = dh.load_config(home)
+    was_at_login = service.installed(profile)
+    pid = _running_pid(profile)
+    if pid and at_login and not was_at_login:
+        _stop(profile)  # running from a terminal: hand it to the login item
+        pid = None
+    if pid is None:
+        pid = _start(profile, at_login=at_login or was_at_login)
+        link = _wait_for_link(profile, pid)
+    elif changed:
+        pid = _restart(profile)
+        link = _wait_for_link(profile, pid)
+    else:
+        link = dh.load_link_state(home, pid)
+    click.echo(f"Device {registration.device_name!r} is running (pid {pid}): {_link_line(link)}.")
+    if at_login or was_at_login:
+        click.echo(f"It starts each time you log in ({service.service_path(profile)}).")
+        _login_env_note(config)
+    elif service.supported():
+        click.echo("It stops when this machine restarts; to start it at login: motet device start --at-login")
+    if not config.get("folders") and not any(config.get(name) for name in SWITCHES):
+        click.echo("It shares nothing yet, so your agents can do nothing on it. For example: "
+                   "motet device connect --clipboard --share ~/projects")
+
+
+def _sign_in(ctx: click.Context, api_url: str) -> None:
+    from .auth import LOGIN_WAIT_SECONDS, login
+
+    click.echo(f"Signing in to {normalize_base_url(api_url)} first.")
+    ctx.invoke(login, device=False, no_browser=False, force_login=False, wait_seconds=LOGIN_WAIT_SECONDS,
+               api_url=api_url)
+
+
+def _sign_in_if_needed(ctx: click.Context, api_url: str) -> None:
+    """Sign in when no credential is there to send; an ended sign-in shows at the first API call."""
+    try:
+        get_api_headers()
+    except click.ClickException:
+        _sign_in(ctx, api_url)
 
 
 @device_group.command("logs")
@@ -485,9 +730,7 @@ def revoke_device(ctx: click.Context, device_id: Optional[str], profile: str, ap
     api_request("DELETE", f"{base}/api/v1/devices/{device_id}", headers=get_api_headers(), timeout=API_TIMEOUT_SECONDS)
     click.echo(f"Revoked device {device_id}.")
     if local:
-        pid = _running_pid(profile)
-        if pid:
-            os.kill(pid, signal.SIGTERM)
+        _stop(profile)
         shutil.rmtree(_home(profile), ignore_errors=True)
         click.echo(f"Removed device profile {profile!r}.")
 

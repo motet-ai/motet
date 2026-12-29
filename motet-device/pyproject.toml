@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "motet-device"
-version = "0.6.0"
+version = "0.7.0"
 description = "Motet device runtime: runs device tools' leaf calls for a tenant's device broker over an encrypted link"
 readme = "README.md"
 license = { text = "FSL-1.1-ALv2" }

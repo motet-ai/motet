@@ -6,6 +6,228 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-28
+
+**Upgrading from 0.6.0: check your `.env` first.** One copied from
+`.env.example` names a placeholder vault key and salt that now take effect:
+remove both lines. With the key, credentials your stack stored no longer open;
+the API and the platform worker refuse the salt (see Security).
+
+### Added
+
+- **What each of your app's users cost, and service accounts that do one
+  job.** `GET /api/v1/cost/people` answers each person's cost, model calls
+  and tokens over a range of UTC days (`from`, `to`, 31 days at most), for
+  one identity provider's people (`provider`), one person (`principal_id`)
+  or everyone, a page at a time. `motet cost people` and `getPeopleCost` in
+  `@motet/client` call it. A service account can now be created with the
+  scope `cost` (`motet service-account create --scope cost`), which reaches
+  the cost reads and nothing else, or `erase` (with `--roles tenant-admin`),
+  which reaches only `POST /api/v1/privacy/people/{id}/delete-all`. An
+  app's backend no longer needs an admin's full credential to erase a user
+  who closed their account.
+- **App sign-ins in Manage.** An organization's admin adds, edits, disables
+  and deletes the sign-ins of its own applications (identity providers) on
+  **Organization › App sign-ins**, instead of only with
+  `motet identity-providers` and the API. **People** on a sign-in's row lists
+  the people it has signed in, most recently seen first, with Sign out,
+  Disable and Enable for each. The list is also
+  `motet identity-providers people <id>` and
+  `GET /api/v1/identity-providers/{provider_id}/people` (`limit`, `cursor`).
+  These people are still not on Organization › People.
+- **Connect your computer in one command.** `motet device connect` signs you
+  in if needed, asks what to share, registers the machine and starts it. Run
+  it again to change what is shared or to start a stopped device.
+- **A device can start when you log in.** `motet device start --at-login`
+  (or `motet device connect --at-login`) starts the device at each login and
+  again if it ends any way but a stop, on macOS and Linux. `motet device
+  stop` and `motet device revoke` turn that off.
+- **`motet device status` says whether the device is connected.** It shows
+  connected, connecting, or the last error (a certificate it cannot verify, a
+  relay it cannot reach) instead of only "running". `motet device start`
+  waits a few seconds and says the same; `status --json` has `link` and
+  `at_login`.
+- **Chat Explorer shows whether your device is connected.** A laptop icon
+  in the header has a green dot while one of your devices is connected, lists
+  your devices and what each shares, and gives the command to connect one.
+  `GET /api/v1/devices` now returns `connected` and `tools` for each device,
+  and `@motet/client` has `listMyDevices`.
+- **Manage links back to chat.** The account menu in Manage has a **Chat**
+  item that opens Chat Explorer in the same organization.
+- **The sign-in page links to the documentation, and a stack has a page for
+  AI agents.** The sign-in page of Chat Explorer and Manage has a **Docs**
+  link and names `/llms.txt`. `GET /llms.txt` needs no sign-in: it is a short
+  Markdown page that says what answers at the address, where the documentation
+  is and how a program signs in. `GET /help` redirects to the documentation.
+  Both point at `https://docs.motet.dev`; set `MOTET_DOCS_URL` to point them
+  at your own copy.
+
+### Changed
+
+- **The license files are a release's only terms.** The public repository also
+  carried terms written for private evaluation access, which called the source
+  confidential, limited it to evaluation, and barred publishing benchmarks and
+  using it with AI models. They are gone from it, and `PUBLIC_RELEASE.md` and
+  `AGENTS.md` now point to `LICENSE`. The licenses themselves did not change.
+- **`motet device configure` applies at once.** A running device restarts
+  with the change, which ends the calls it is running; before, you had to
+  stop and start it yourself. Pass `--no-restart` to keep the old behaviour.
+- **An agent can read and edit files while another agent's command runs in the
+  same workspace.** Sub-agents and background calls share their chat's
+  workspace. File and process requests no longer wait behind another agent's
+  command, or behind another agent's `read` that waits for a process's output;
+  commands still run one at a time. A command can therefore list, and
+  save as an output, a file another agent wrote while it ran. A workspace that
+  was already running behaves as before until it restarts.
+- **A command whose tool call has run out of time does not run.** One still
+  waiting its turn is answered "not started"; one still running is stopped, up
+  to 2 seconds before the call's limit. Before, both could go on after the
+  agent was told the call had timed out. For long work use `core.code_process`
+  or `core.skill_process`.
+- **A sub-agent asked for more has its earlier tool results in full.** A
+  follow-up no longer runs tools again for what its reply left out. When its
+  history does not fit, the oldest large results become short notes that name
+  the saved copy, and long texts it sent to tools are cut to their start, before
+  any turn is dropped. A run that stopped without an answer leaves what it read
+  too. It costs more tokens on every
+  follow-up, and the sub-agent's conversation is much larger: it keeps the
+  pages, mail and files its tools read until the conversation is deleted. Those
+  results are not refreshed. A sub-agent's instructions now say to call the tool
+  again before stating something that can change, but a small model may still
+  answer from the old result.
+- **Agents are told to run long commands as managed processes.** A command that
+  may take more than 5 minutes, or more than 30 seconds while sub-agents work in
+  the same workspace, goes to `core.code_process` or `core.skill_process`, so it
+  is not stopped at the call's limit and other agents' commands do not wait for
+  it. The agent waits for such a command with one call: `read` with the new
+  `until_exit: true` answers when the process has ended, or after
+  `wait_seconds` (up to 240), and a read of an ended process says, in
+  `files_note`, that its files reach the person only when a shell call names
+  them in `output_paths`. A sub-agent given `core.code_shell` now gets
+  `core.code_process` with it, and one given `core.skill_shell` gets
+  `core.skill_process`. An agent of yours with its own prompt reads all of this
+  in the tools' descriptions.
+
+### Fixed
+
+- **A service account whose creation failed is no longer left active.** When
+  `POST /api/v1/service-accounts` (`motet service-account create`) failed
+  after the account was recorded, for example while the stack's Valkey took
+  no writes, the call answered 500 and returned no token, but the account
+  stayed in the list as active with a token nobody held. The account is now
+  revoked when its creation fails. Accounts left this way by an earlier
+  failure are still listed: revoke them with `motet service-account revoke`.
+- **A device connects to a local stack that is over a year old.** The local
+  device relay's certificate lasts a year and was never made again, and its CA
+  was one Python 3.13 and later refuse, so `motet device start` logged
+  `CERTIFICATE_VERIFY_FAILED` and no device tool worked. `motet local up` and
+  `motet local recreate` now make the certificate again when it has expired, is
+  within 7 days of expiring or would be refused, and say so. After that,
+  restart the relay (`motet local restart device-relay`) and register each
+  device again (`motet device register`).
+- **An agent uses your connected device when you ask.** With a device
+  connected, a plain request such as "what is on my clipboard?" was often
+  answered "I can't reach your device": the agent did not look for the device
+  tools. A turn now tells the agent that your device is connected and which
+  tools it offers. With none connected, the agent looks for a device
+  tool before it answers and tells you how to connect your computer, instead
+  of saying it has no such tool.
+- **The API stops within about 3 seconds, however many chats are open.** It
+  served nothing new while it stopped, and with one chat stream open it waited
+  until Docker killed it after 10 seconds, on every restart. Requests under way
+  now get 3 seconds, then streams are closed; Chat Explorer and `@motet/client`
+  pick a reply up again by themselves.
+- **An update no longer cuts off work that is still running.** Replacing a seat
+  ended a workspace's running shell command at once, and failed any other step
+  that needed more than 60 seconds, such as a long model reply. Running steps now
+  get up to 5 minutes. A workspace command can still be ended if its organization
+  is never idle for those 5 minutes.
+- In a later message of a chat, the agent can again ask a sub-agent for more.
+  Its history kept only the start of the `core.spawn_agents` result, which
+  usually cut off the sub-agent's id. After a wait for an approval, it now also
+  has the sub-agents' results in place of the wait.
+- With a Gemini model, an agent's history no longer loses earlier tool calls. A
+  call in a later step replaced the record of one made before it.
+- **A microVM workspace or tenant Valkey that is stopped no longer loses what
+  was written just before.** A stop that keeps the volume and not the memory
+  now has the machine write its disk first, and goes on after 30 seconds if the
+  machine does not answer. A tenant Valkey's clients are held while it stops.
+- **On Docker, a request with other credentials no longer changes what a running
+  command can reach.** A workspace whose traffic goes through its gate took a
+  request's credentials as it arrived, so a command already running could lose
+  or gain access. They now apply when the request's turn comes.
+- A managed process started with `restart: on_wake` comes back when its microVM
+  workspace starts again without its memory, also when the process was too busy
+  to be paused as the workspace was put away. It was recorded as exited and
+  stayed down.
+- In a later message of a chat, the agent
+  is told when an earlier tool result was cut to a preview, and how to read the
+  rest: with `core.artifact_read` when a copy was saved (the agent is now offered
+  that tool), otherwise by running the tool again. A result of 200 characters or
+  fewer is kept whole.
+- **A new workspace no longer starts late because another one is asleep.** On
+  microVM hosts, while one of an organization's workspaces slept with a process
+  kept, each new workspace of that organization first looked for the sleeping
+  one's saved memory and could start a second or more later, and ten started
+  together several seconds later. It never got the other workspace's files or
+  memory.
+
+### Security
+
+- **The local stack's ports listen on your machine only.** `motet local up`
+  published Postgres, Valkey, Keycloak and every other port on all of the
+  machine's addresses, with passwords anyone can read in the compose file. They
+  now listen on `127.0.0.1`. If another machine used one of them, put a reverse
+  proxy in front, or set `MOTET_BIND_ADDRESS` to the address to publish on: it
+  applies to every port, the databases included, so keep a firewall in front.
+  With Firecracker seats the ports are still published on every address, since
+  the seats need them. If you run `docker compose` yourself on Docker Engine on
+  Linux, set `MOTET_PREVIEW_RELAY_BIND_ADDRESS` to Docker's bridge address
+  (usually `172.17.0.1`) for workspace previews; `motet local up` does it for
+  you.
+- **You can set the local stack's vault master key.** The compose file had one
+  fixed, public key and ignored `MOTET_VAULT_MASTER_KEY`. It now takes yours
+  from the shell or `.env`; make one with `openssl rand -hex 32` before the
+  first `motet local up`, and keep it. With none set it still uses the public
+  development key. **Before you upgrade, check your `.env`:** one copied from
+  `.env.example` names a placeholder key that now takes effect, and
+  credentials your stack already stored no longer open under it. Remove that
+  line to keep them. Remove its `MOTET_VAULT_SALT` placeholder too: it is not
+  hexadecimal, and the API and the platform worker now refuse it.
+- **The local stack uses one vault salt.** Only the service that seeds the vault
+  read `MOTET_VAULT_SALT` from `.env`, so with a salt set it sealed credentials
+  the other services could not open. Every service that opens the vault now gets
+  it. If you had set a salt, credentials stored through the API or Manage were
+  sealed without it: remove the setting to keep them, or enter them again.
+- **A microVM no longer reaches the other services of the host it runs on.**
+  A workspace, bundle or MCP server microVM could connect to ports on its own
+  host's public address, among them the image registry, which asked for no
+  password. It now reaches only what its kind needs, and the web and preview
+  ports that the internet reaches. `100.64.0.0/10` is denied like the private
+  ranges. If your code reached a service of your own on the host or in that
+  range, name it in `MOTET_FC_EGRESS_ALLOW_<ROLE>`. The image registry now
+  answers on the host's loopback only.
+- **A command in a microVM workspace can no longer read the workspace's link
+  secret.** The host served its own record of the workspace to anything inside
+  it. It now serves only the three files the microVM reads.
+- **A command in a microVM workspace cannot change what the workspace's server
+  runs or writes.** The managed processes' logs and records under
+  `/scratch/.motet/processes/` are read-only to commands: they can still read
+  the logs, and cannot write, delete or replace anything there. The agent's file
+  tools do not write there either, and no file request or working directory is
+  followed through a link out of `/scratch`: a working directory that is such a
+  link is now refused. In a Docker workspace the container is the boundary.
+- **A command in a workspace cannot leave a shell startup file that runs in
+  later commands.** `core.code_shell`, `core.skill_shell` and the process tools
+  run `bash --norc -c` in place of `bash -lc`, so no `.bash_profile`,
+  `.bash_login`, `.profile`, `.bash_logout` or `.bashrc` under `/scratch` is
+  read. A command that needs a variable or a `PATH` entry sets it itself.
+  `/etc/profile` and `/etc/profile.d` are not read either: an image that sets
+  variables only there names them in `ENV`. A managed process started with
+  `restart: on_wake` before this version keeps its old command until you stop it
+  and start it again. Settings a program reads from `/scratch` (`.gitconfig`,
+  `pip.conf`, `.npmrc` and the like) still apply to later commands.
+
 ## [0.6.0] - 2026-12-24
 
 **Upgrading from 0.5.0: start a new stack on empty volumes.** Credentials that

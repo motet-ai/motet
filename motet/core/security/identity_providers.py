@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-07
+Last Modified: 2026-12-28
 
 Description:
     An organization names the identity providers whose tokens it trusts:
@@ -90,7 +90,7 @@ NO_NAME_CLAIM = "none"
 RECORD_CACHE_SECONDS = 5.0
 ORIGIN_CACHE_SECONDS = 30.0
 
-_PROVIDER_ID = re.compile(r"^[a-z0-9-]{1,40}$")
+PROVIDER_ID_PATTERN = re.compile(r"^[a-z0-9-]{1,40}$")
 _PROJECT_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SURFACE_ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,127}$")
 _CLAIM_NAME = re.compile(r"^[A-Za-z0-9_.:/-]{1,64}$")
@@ -256,7 +256,7 @@ def provider_from_fields(tenant_id: str, fields: Mapping[str, Any]) -> IdentityP
     from motet.core.security.endpoint_urls import endpoint_url_refusal
 
     provider_id = str(fields.get("provider_id") or "").strip()
-    if not _PROVIDER_ID.match(provider_id):
+    if not PROVIDER_ID_PATTERN.match(provider_id):
         raise IdentityProviderInvalid("provider_id must be 1 to 40 characters of a-z, 0-9 and '-'")
     jwks_url = str(fields.get("jwks_url") or "").strip()
     has_keys = bool(fields.get("public_keys"))
@@ -546,7 +546,8 @@ __all__ = [
     "AUDIENCE_CLAIMS", "DEFAULT_NAME_CLAIM", "DEFAULT_TOKEN_SECONDS", "IdentityProvider",
     "IdentityProviderConflict", "IdentityProviderInvalid", "IdentityProviderRecord", "MAX_AUDIENCES",
     "MAX_ORIGINS", "MAX_PROVIDERS", "MAX_PUBLIC_KEYS", "MAX_SURFACES", "MAX_TOKEN_SECONDS",
-    "MIN_TOKEN_SECONDS", "NO_NAME_CLAIM", "ORIGIN_CACHE_SECONDS", "PostgresIdentityProviderRecord",
+    "MIN_TOKEN_SECONDS", "NO_NAME_CLAIM", "ORIGIN_CACHE_SECONDS", "PROVIDER_ID_PATTERN",
+    "PostgresIdentityProviderRecord",
     "RECORD_CACHE_SECONDS", "TABLE", "allowed_origins", "cached_origins", "forget_providers", "get_identity_provider_record",
     "origin_refusal", "provider_for_issuer", "provider_from_fields", "public_key_refusal",
     "set_identity_provider_record", "tenant_provider", "tenant_providers", "with_stamps",

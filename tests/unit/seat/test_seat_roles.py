@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-15
+Last Modified: 2026-12-24
 
 Description:
     The guest's seat roles (``motet.core.seat.roles``) and the host agent's
@@ -69,6 +69,7 @@ def test_guest_and_host_role_tables_agree() -> None:
         assert guest.golden_marker == mine.golden_marker, name
         assert guest.serving_marker == mine.serving_marker, name
         assert guest.quiesce_marker == mine.quiesce_marker, name
+        assert guest.has_volume == (mine.volume is not None), name
 
 
 def test_guest_runtimes_print_the_markers_the_table_names() -> None:

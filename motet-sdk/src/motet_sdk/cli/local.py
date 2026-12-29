@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-28
 
 Description:
     Local development stack commands for starting, stopping, restarting, and
@@ -14,8 +14,12 @@ Description:
     directory is missing so the ``redis-tls`` proxy can start on a clean clone,
     and the device relay's certificate (``tls/device-relay.crt`` and
     ``.key``, with ``tls/device-relay-ca.crt`` that devices verify it with)
-    when it is missing; without openssl, or when openssl fails, they stop
-    with an error, since the relay cannot start without it.
+    when it is missing, and again when a device could no longer verify
+    the relay with it (expired or within 7 days of it, or a CA that does
+    not say it signs certificates); without openssl, or when openssl
+    fails, they stop with an error, since the relay cannot start without
+    it. After a replacement the relay has to restart and each device has
+    to register again; ``local up`` says so.
     ``motet local mode lima`` (or ``--worker-backend firecracker``)
     points the lifecycle worker at a Firecracker host agent and, on a
     Mac, runs Compose inside the Lima VM so seats and Valkey share one
@@ -60,6 +64,11 @@ Notes:
       test servers for ``acme``, as a deploy's ``finish-deploy`` does.
     - ``local up`` pulls Motet-bearing images from MOTET_IMAGE_REGISTRY when the
       tag is not local. ``--build`` rebuilds those images from this tree.
+    - The stack's ports are published on 127.0.0.1 unless
+      ``MOTET_BIND_ADDRESS`` names another address. ``local up`` and
+      ``local recreate`` publish them on every address in Firecracker mode,
+      and the preview relay's workspace port on the bridge gateway with
+      Docker Engine on Linux (``_ensure_bind_env``).
     - Defaults to orphan cleanup on down/restart to avoid stale containers.
     - SSO login stores OAuth state in Redis through ``redis-tls``. A missing
       ``tls/`` directory leaves that hostname unresolvable while the proxy
@@ -159,6 +168,68 @@ def _ensure_image_pin_env() -> None:
     os.environ.setdefault("MOTET_IMAGE_REGISTRY", DEFAULT_IMAGE_REGISTRY)
     if not (os.environ.get("MOTET_IMAGE_TAG") or "").strip():
         os.environ["MOTET_IMAGE_TAG"] = f"v{get_version()}"
+
+
+BIND_ADDRESS_ENV = "MOTET_BIND_ADDRESS"
+PREVIEW_BIND_ADDRESS_ENV = "MOTET_PREVIEW_RELAY_BIND_ADDRESS"
+EVERY_ADDRESS = "0.0.0.0"
+
+
+def _compose_setting(root: Path, name: str) -> str:
+    """A setting as Compose reads it: the environment, else the ``.env`` beside the compose file."""
+    value = (os.environ.get(name) or "").strip()
+    if value:
+        return value
+    try:
+        lines = (root / ".env").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return ""
+    for line in reversed(lines):
+        key, sep, raw = line.strip().removeprefix("export ").partition("=")
+        if sep and key.strip() == name:
+            return raw.split(" #", 1)[0].strip().strip("\"'")
+    return ""
+
+
+def _linux_engine_bridge_gateway() -> str:
+    """The address ``host.docker.internal`` is on a Docker Engine running on this Linux machine; else ``""``.
+
+    Docker Desktop (on any system) forwards that name to 127.0.0.1 itself.
+    """
+    if platform.system() != "Linux":
+        return ""
+    engine = subprocess.run(["docker", "info", "--format", "{{.OperatingSystem}}"],
+                            capture_output=True, text=True, check=False)
+    if engine.returncode != 0 or "Docker Desktop" in (engine.stdout or ""):
+        return ""
+    bridge = subprocess.run(["docker", "network", "inspect", "bridge", "--format",
+                             "{{range .IPAM.Config}}{{.Gateway}} {{end}}"],
+                            capture_output=True, text=True, check=False)
+    gateways = [g for g in (bridge.stdout or "").split() if re.fullmatch(r"\d+(\.\d+){3}", g)]
+    if bridge.returncode != 0 or not gateways:
+        click.echo("Docker's bridge gateway was not found: workspace previews will not open. "
+                   f"Set {PREVIEW_BIND_ADDRESS_ENV} to the address host.docker.internal has in a container.")
+        return ""
+    return gateways[0]
+
+
+def _ensure_bind_env(root: Path, backend: str) -> None:
+    """Where the published ports listen, for what has to reach them from outside this machine's loopback.
+
+    The compose file's default is 127.0.0.1. Firecracker seats dial the
+    datastores, the gateway and the API at the Compose host, so that mode
+    publishes on every address. On Docker Engine on Linux a workspace dials
+    the preview relay at the bridge gateway. A setting the person made stays.
+    """
+    if backend == "firecracker" and not _compose_setting(root, BIND_ADDRESS_ENV):
+        os.environ[BIND_ADDRESS_ENV] = EVERY_ADDRESS
+        click.echo("Firecracker seats reach the stack over the network: its ports are published on every address "
+                   f"of the Compose host (set {BIND_ADDRESS_ENV} to choose one).")
+    if _compose_setting(root, PREVIEW_BIND_ADDRESS_ENV) or _compose_setting(root, BIND_ADDRESS_ENV) == EVERY_ADDRESS:
+        return
+    gateway = _linux_engine_bridge_gateway()
+    if gateway:
+        os.environ[PREVIEW_BIND_ADDRESS_ENV] = gateway
 
 
 # What decides what the images install: a pre-release checkout's images are
@@ -348,13 +419,62 @@ DEVICE_RELAY_NAMES = ("localhost", "device-relay")
 DEVICE_RELAY_IPS = ("127.0.0.1",)
 
 
-def _ensure_device_relay_cert(repo_root: Path | None = None) -> None:
+#: A device relay certificate with less than this left is made again.
+DEVICE_RELAY_CERT_RENEW_SECONDS = 7 * 24 * 3600
+DEVICE_RELAY_CERT_DAYS = 365
+
+_DEVICE_RELAY_CA_CONFIG = """[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = v3_ca
+[dn]
+CN = Motet local device relay CA
+O = Motet
+C = US
+[v3_ca]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+"""
+
+
+def _device_relay_cert_problem(openssl: str, crt: Path, ca: Path) -> Optional[str]:
+    """Why a device could not verify the relay with these files; None when it can.
+
+    A device verifies the relay the way Python's default TLS settings do:
+    both certificates in date, the CA marked as one that signs certificates
+    (key usage), and the relay's certificate signed by it.
+    """
+    for path in (crt, ca):
+        ends = subprocess.run([openssl, "x509", "-in", str(path), "-noout", "-checkend",
+                               str(DEVICE_RELAY_CERT_RENEW_SECONDS)], check=False, capture_output=True, text=True)
+        if ends.returncode != 0:
+            return f"tls/{path.name} has expired or expires within 7 days"
+    text = subprocess.run([openssl, "x509", "-in", str(ca), "-noout", "-text"], check=False, capture_output=True,
+                          text=True).stdout
+    if "Certificate Sign" not in text:
+        return f"tls/{ca.name} is not marked as a certificate that signs others (no key usage)"
+    verify = subprocess.run([openssl, "verify", "-x509_strict", "-CAfile", str(ca), str(crt)], check=False,
+                            capture_output=True, text=True)
+    if verify.returncode != 0:
+        details = (verify.stderr or verify.stdout or "unknown error").strip().splitlines()[-1][:200]
+        return f"tls/{crt.name} is not accepted with tls/{ca.name} ({details})"
+    return None
+
+
+def _ensure_device_relay_cert(repo_root: Path | None = None) -> bool:
     """The local device relay's TLS certificate: tls/device-relay.crt and .key.
 
-    Signed by the local CA (tls/ca.key) when there is one, else self-signed;
-    either way tls/device-relay-ca.crt is what a device verifies it with
-    (the API hands it out at registration). Names: localhost and
-    device-relay, and IP 127.0.0.1.
+    Signed by a CA of its own, tls/device-relay-ca.crt, which is what a
+    device verifies the relay with (the API hands it out at registration);
+    the CA's key is not kept. Names: localhost and device-relay, and IP
+    127.0.0.1. Both are made when missing, and made again when a device
+    could no longer verify the relay with them (expired or within 7 days of
+    it, a CA with no key usage, a certificate the CA did not sign).
+
+    Returns:
+        True when existing files were replaced: the relay has to restart
+        and every device has to register again.
 
     Raises:
         click.ClickException: openssl is missing or fails; the relay cannot
@@ -363,30 +483,36 @@ def _ensure_device_relay_cert(repo_root: Path | None = None) -> None:
     root = repo_root or _get_compose_file().parent
     tls_dir = root / "tls"
     crt, key, ca_out = tls_dir / "device-relay.crt", tls_dir / "device-relay.key", tls_dir / "device-relay-ca.crt"
-    if crt.is_file() and key.is_file() and ca_out.is_file():
-        return
     openssl = shutil.which("openssl")
+    replacing = crt.is_file() and key.is_file() and ca_out.is_file()
     if openssl is None:
+        if replacing:
+            return False  # nothing to check them with: the stack starts with what it has
         raise click.ClickException("openssl is required to make the device relay's TLS certificate "
                                    "(tls/device-relay.crt); install openssl and run this again.")
+    if replacing:
+        problem = _device_relay_cert_problem(openssl, crt, ca_out)
+        if problem is None:
+            return False
+        click.echo(f"Making the device relay's TLS certificate again: {problem}.")
     tls_dir.mkdir(parents=True, exist_ok=True)
     san = ",".join([*(f"DNS:{name}" for name in DEVICE_RELAY_NAMES), *(f"IP:{ip}" for ip in DEVICE_RELAY_IPS)])
     subject = "/CN=device-relay/O=Motet/C=US"
-    ca_key, ca_crt = tls_dir / "ca.key", tls_dir / "ca.crt"
+    days = str(DEVICE_RELAY_CERT_DAYS)
+    ca_key, ca_cnf, serial = tls_dir / "device-relay-ca.key", tls_dir / "device-relay-ca.cnf", tls_dir / "device-relay-ca.srl"
     csr, ext = tls_dir / "device-relay.csr", tls_dir / "device-relay.ext"
-    if ca_key.is_file() and ca_crt.is_file():
-        ext.write_text(f"subjectAltName={san}\n", encoding="utf-8")
-        steps = [
-            [openssl, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(csr),
-             "-subj", subject],
-            [openssl, "x509", "-req", "-in", str(csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial",
-             "-out", str(crt), "-days", "365", "-sha256", "-extfile", str(ext)],
-        ]
-        ca_source = ca_crt
-    else:
-        steps = [[openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(crt),
-                  "-days", "365", "-subj", subject, "-addext", f"subjectAltName={san}"]]
-        ca_source = crt
+    ca_cnf.write_text(_DEVICE_RELAY_CA_CONFIG, encoding="utf-8")
+    ext.write_text(f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
+                   "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+                   "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n", encoding="utf-8")
+    steps = [
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_out),
+         "-days", days, "-sha256", "-config", str(ca_cnf)],
+        [openssl, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(csr),
+         "-subj", subject],
+        [openssl, "x509", "-req", "-in", str(csr), "-CA", str(ca_out), "-CAkey", str(ca_key), "-CAcreateserial",
+         "-CAserial", str(serial), "-out", str(crt), "-days", days, "-sha256", "-extfile", str(ext)],
+    ]
     try:
         for argv in steps:
             result = subprocess.run(argv, check=False, capture_output=True, text=True)
@@ -395,12 +521,23 @@ def _ensure_device_relay_cert(repo_root: Path | None = None) -> None:
                 raise click.ClickException(f"Could not make the device relay's TLS certificate ({details}); "
                                            "the relay cannot start without it.")
     finally:
-        for leftover in (csr, ext):
+        for leftover in (csr, ext, ca_cnf, serial, ca_key):
             leftover.unlink(missing_ok=True)
-    shutil.copyfile(ca_source, ca_out)
     key.chmod(0o600)
     for path in (crt, ca_out):
         path.chmod(0o644)
+    return replacing
+
+
+#: What ``local up`` says after it replaced the device relay's certificate.
+DEVICE_RELAY_CERT_REPLACED_NOTE = (
+    "The device relay has a new certificate. Restart the relay to use it (motet local restart device-relay), "
+    "then register each device again (motet device register) and start it."
+)
+#: The same when the relay is being recreated anyway.
+DEVICE_RELAY_CERT_REREGISTER_NOTE = (
+    "The device relay has a new certificate. Register each device again (motet device register) and start it."
+)
 
 
 def _ensure_local_tls_certs(repo_root: Path | None = None) -> None:
@@ -857,13 +994,15 @@ def up_cmd(
     seeded tenant's seats are then ensured unless --no-warm.
     """
     _ensure_local_tls_certs()
-    _ensure_device_relay_cert()
+    if _ensure_device_relay_cert():
+        click.echo(DEVICE_RELAY_CERT_REPLACED_NOTE)
     root = _get_compose_file().parent
     if not build and _prerelease_rebuild_needed(root):
         click.echo("Pre-release images: locked dependencies or image recipes changed since the last local build; rebuilding.")
         build = True
     backend = resolve_worker_backend(worker_backend)
     apply_worker_backend(backend)
+    _ensure_bind_env(root, backend)
     args: List[str] = ["up", "-d"]
     if build:
         args.append("--build")
@@ -982,13 +1121,16 @@ def recreate_cmd(
     container until they are re-minted.
     """
     _ensure_local_tls_certs()
-    _ensure_device_relay_cert()
+    if _ensure_device_relay_cert():
+        click.echo(DEVICE_RELAY_CERT_REPLACED_NOTE if services and "device-relay" not in services
+                   else DEVICE_RELAY_CERT_REREGISTER_NOTE)
     root = _get_compose_file().parent
     if not build and not services and _prerelease_rebuild_needed(root):
         click.echo("Pre-release images: locked dependencies or image recipes changed since the last local build; rebuilding.")
         build = True
     backend = resolve_worker_backend(worker_backend)
     apply_worker_backend(backend)
+    _ensure_bind_env(root, backend)
     templates, others = _split_templates(services)
     if others or not services:
         args: List[str] = ["up", "-d", "--force-recreate", "--remove-orphans"]

@@ -5,15 +5,20 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-25
 
 Description:
     The last stage of the context preparation pipeline: it holds a
     conversation's history to the turn's history size, in tokens, and counts
     what the model receives. Every system message is kept (the agent's
     prompt, Motet's memory facts and Files, per-turn notes and protected
-    client prompts: all belong to the turn being answered) and counts first;
-    past turns are then kept from the newest back, whole turns only, and the
+    client prompts: all belong to the turn being answered) and counts first.
+    When the history does not fit, stored turns' large tool results (a
+    sub-agent's, which it holds in full) are first replaced by short notes
+    naming the saved copy, and the long texts in its calls' arguments are cut
+    to their start, oldest first and at least
+    ``SHRINK_BLOCK_SHARE`` of the size at a time, so which results are whole
+    changes rarely. Past turns are then kept from the newest back, whole turns only, and the
     turn being answered is always kept. The cut moves in blocks of
     ``HISTORY_BLOCK_TURNS`` turns, so the start of the history a model sees
     stays the same between blocks and a provider's cached prefix stays
@@ -65,7 +70,7 @@ Notes:
       ``system_messages_kept``, and ``context_info["earlier_turns"]`` holds
       the count.
     - ``context_info`` reports ``token_budget`` (the size), ``history_tokens``
-      (estimated tokens kept), ``turns_kept``, ``turns_dropped``,
+      (estimated tokens kept), ``results_shortened``, ``turns_kept``, ``turns_dropped``,
       ``token_budget_dropped`` (messages cut, before the tool-call sanitizer),
       ``system_messages_kept`` and ``token_count`` (estimated tokens of
       everything prepared), which the long-conversation evaluation reads.
@@ -78,10 +83,12 @@ from __future__ import annotations
 
 import math
 import time
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ...models.adapters.providers.message_history_sanitizer import sanitize_orphan_tool_call_messages
-from ...types import AGENT_SKILL_CATALOG_CONTENT_KIND, AGENT_SKILL_CONTENT_KIND, is_inbox_message
+from ...types import (
+    AGENT_SKILL_CATALOG_CONTENT_KIND, AGENT_SKILL_CONTENT_KIND, RUN_STEP_KEY, Message, is_inbox_message,
+)
 from .types import ContextPipelineState
 
 # Matches the renderer's per-request image cap (RequestContext.max_images).
@@ -98,6 +105,9 @@ MIN_HISTORY_TOKENS = 2_000
 _PRICE_STEP_SHARE = 0.8
 _RAIL_SHARE = 0.5
 _SYSTEM_ROLES = ("system", "developer")
+# Stored tool results are shortened at least this share of the history size at a time, so that which are whole
+# changes rarely and a provider's cached prefix lasts.
+SHRINK_BLOCK_SHARE = 0.4
 #: ``metadata.source`` of the line that says how many earlier turns are left out.
 EARLIER_TURNS_SOURCE = "earlier_turns"
 
@@ -214,6 +224,45 @@ def _turns(messages: List[Any]) -> List[List[Any]]:
     return turns
 
 
+def _shorten_stored_results(turns: List[List[Any]], *, over: int, budget: int, ratio: float) -> Dict[int, Any]:
+    """Shorten stored turns' large tool results and arguments, oldest first, until at least ``over`` tokens are freed.
+
+    A result becomes a stub, and a sub-agent's call keeps the start of its long arguments. What is freed is
+    rounded up to a whole ``SHRINK_BLOCK_SHARE`` of ``budget``. ``turns`` is changed in place;
+    a message is replaced, never edited. Returns each replaced message's stub by the message's ``id``.
+    """
+    from ...conversations.transcript_replay import TURN_SEQUENCE_KEY
+    from .prompt_fit import CLEAR_MIN_CHARS, CLEARED_KEY, is_large_output, left_out_arguments, left_out_output_text
+
+    step = max(1, int(budget * SHRINK_BLOCK_SHARE))
+    goal = math.ceil(over / step) * step
+    freed = 0
+    replaced: Dict[int, Any] = {}
+    for turn in turns:
+        for index, msg in enumerate(turn):
+            if freed >= goal:
+                return replaced
+            metadata = getattr(msg, "metadata", None) or {}
+            if TURN_SEQUENCE_KEY not in metadata:
+                continue
+            stub: Message
+            calls = (getattr(msg, "tool_calls_canonical", None) or []) if metadata.get(RUN_STEP_KEY) else []
+            if any(len(call.arguments_json) >= CLEAR_MIN_CHARS for call in calls):
+                stub = msg.model_copy(update={"tool_calls_canonical": [
+                    call if len(call.arguments_json) < CLEAR_MIN_CHARS else call.model_copy(
+                        update={"arguments_json": left_out_arguments(call.arguments_json), "arguments": None})
+                    for call in calls]})
+            elif is_large_output(msg):
+                stub = msg.model_copy(update={"content": left_out_output_text(msg), "content_parts": None,
+                                              "metadata": {**metadata, CLEARED_KEY: True}})
+            else:
+                continue
+            freed += int((message_tokens(msg) - message_tokens(stub)) * ratio)
+            turn[index] = stub
+            replaced[id(msg)] = stub
+    return replaced
+
+
 class TokenBudgetProvider:
     """Apply context token budget and final token accounting."""
 
@@ -256,6 +305,14 @@ class TokenBudgetProvider:
             fixed = int(approx_tokens(always) * ratio)
             turn_tokens = [int(approx_tokens(turn) * ratio) for turn in turns]
             history = sum(turn_tokens)
+            shortened: Dict[int, Any] = {}
+            if fixed + history > budget:
+                shortened = _shorten_stored_results(turns, over=fixed + history - budget, budget=budget, ratio=ratio)
+                if shortened:
+                    state.messages = [shortened.get(id(msg), msg) for msg in state.messages]
+                    turn_tokens = [int(approx_tokens(turn) * ratio) for turn in turns]
+                    history = sum(turn_tokens)
+            state.context_info["results_shortened"] = len(shortened)
             dropped_turns = 0
             while dropped_turns < len(turns) - 1 and fixed + history > budget:
                 history -= turn_tokens[dropped_turns]

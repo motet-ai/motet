@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-26
 
 Description:
     The control plane's record of every Firecracker seat, whatever its role
@@ -1320,6 +1320,29 @@ class SeatRegistry:
 
     def clear_idle(self, tenant_id: str) -> None:
         self.store.delete(_key("idle_since", tenant_id))
+
+    # --- the roll: since when a seat a deploy replaces has been waiting for its commands ---
+
+    #: How long a wait's start is kept: past any wait, so a pass always finds the one it is in.
+    ROLL_WAIT_TTL_SECONDS = 3600
+
+    @staticmethod
+    def _roll_wait_key(record: SeatRecord) -> str:
+        """Of the seat's current run: a bundle seat started again under the same id begins a wait of its own."""
+        return _key("roll_wait", record.seat_id, repr(float(record.run_started_at)))
+
+    def begin_roll_wait(self, record: SeatRecord, now: float) -> float:
+        """The start of the roll's wait for ``record``'s commands: ``now`` unless the wait already runs."""
+        key = self._roll_wait_key(record)
+        if self.store.cas(key, None, repr(float(now)), self.ROLL_WAIT_TTL_SECONDS):
+            return float(now)
+        return self.roll_waits([record]).get(record.seat_id, float(now))
+
+    def roll_waits(self, records: Iterable[SeatRecord]) -> Dict[str, float]:
+        """Those of ``records`` the roll is waiting for, each with when its wait began (one read)."""
+        asked = list(records)
+        return {record.seat_id: float(since)
+                for record, since in zip(asked, self.store.mget([self._roll_wait_key(r) for r in asked])) if since}
 
     # --- holds: work no roster counts that keeps a tenant's seats up (a publish's listing in a seat) ---
 

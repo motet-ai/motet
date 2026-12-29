@@ -5,14 +5,17 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-12-13
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Full-page signed-out landing used when the user is not authenticated.
  *     The app shell is not rendered, so session data is not left on screen.
  *     Variants: ``welcome`` (first visit), ``signed_out`` (after Logout) and
  *     ``expired`` (the session ended and could not be refreshed; shown when
- *     the automatic sign-in redirect did not happen).
+ *     the automatic sign-in redirect did not happen). Under the sign-in
+ *     buttons are two plain links that need no sign-in: Docs (``/help``,
+ *     which the API redirects to the documentation) and ``/llms.txt``, the
+ *     stack's page for AI agents and programs.
  *
  * Dependencies:
  *     - Ant Design: Button, Card, Space, Typography, theme
@@ -59,6 +62,10 @@ export interface SignedOutPageProps {
   isDarkMode?: boolean;
   /** Theme toggle; omit to hide the control */
   onToggleDarkMode?: () => void;
+  /** Where the Docs link goes; the API redirects ``/help`` to the documentation. null hides it */
+  docsHref?: string | null;
+  /** The stack's page for AI agents and programs. null hides it */
+  agentsHref?: string | null;
 }
 
 function copyFor(variant: SignedOutVariant, productLabel?: string): { title: string; description: string } {
@@ -98,6 +105,8 @@ export function SignedOutPage({
   logoSrc,
   isDarkMode,
   onToggleDarkMode,
+  docsHref = "/help",
+  agentsHref = "/llms.txt",
 }: SignedOutPageProps) {
   const { token } = useToken();
   const { title, description } = copyFor(variant, productLabel);
@@ -174,6 +183,21 @@ export function SignedOutPage({
               Use an API key or JWT
             </Button>
           </Space>
+
+          {docsHref || agentsHref ? (
+            <Space size="middle" wrap style={{ fontSize: 13 }}>
+              {docsHref ? (
+                <a href={docsHref} target="_blank" rel="noopener">
+                  Docs
+                </a>
+              ) : null}
+              {agentsHref ? (
+                <Text type="secondary" style={{ fontSize: 13 }}>
+                  AI agents: read <a href={agentsHref}>{agentsHref}</a>
+                </Text>
+              ) : null}
+            </Space>
+          ) : null}
         </Space>
       </Card>
     </div>

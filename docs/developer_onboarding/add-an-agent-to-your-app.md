@@ -29,6 +29,10 @@ motet identity-providers add portal \
   --daily-limit-usd 50
 ```
 
+The same form is in Manage, on **Organization › App sign-ins** (**Add sign-in**).
+
+![App sign-ins in Manage: each sign-in with its issuer, the project, surfaces and origins its people use, its keys and spend limits, and People, Edit and Disable on its row](../images/manage-app-sign-ins.png)
+
 Auth0, Clerk, Firebase, Cognito and any other OpenID Connect sign-in work as they are: the key endpoint is read from the issuer. An app with no identity provider of its own signs a short token per user on its backend and adds the public key instead (`--public-key-file`); the sample app does this. The token rules, every field and how to stop access are in [Your application's own sign-in](./authentication.md#your-applications-own-sign-in).
 
 Each of your users becomes a person of the organization the first time they call, with the role `limited`:

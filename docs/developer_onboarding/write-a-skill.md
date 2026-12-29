@@ -97,6 +97,14 @@ motet deploy dir-deploy .
 
 Lint holds each `SKILL.md` to the public format's constraints, and publish refuses what lint refuses. `motet skills list` shows what is loaded.
 
+Publishing installs the bundle for your organization and keeps the version private to it. A platform admin's publish is the platform's own and installs the bundle for every organization; `--publisher ORGANIZATION` publishes into that organization's registry and installs it there alone:
+
+```bash
+motet deploy dir-deploy . --publisher acme
+```
+
+Publish builds the bundle's image and audits its Python packages. A package with a known high or critical vulnerability that a newer release fixes is refused, naming the package and the release that fixes it: raise the pin in the bundle's requirements file and publish again.
+
 ## Give it to an agent
 
 Each turn sees only the skills its agent selects, out of those installed for the turn's organization and project.
@@ -117,6 +125,49 @@ A person can also load a skill by name: `/refund-policy` or `$refund-policy` in 
 ## Use a skill you already have
 
 The format is the public Agent Skills one, and that compatibility is not theoretical: the published vendor skill set (`pdf`, `xlsx`, `pptx`, `docx`, `mcp-builder` and a dozen more) is used unmodified as a test fixture. `motet bundle init my-skills --type skills --from <repository, zip or folder>` turns published skills into a bundle as they are. [Skills reference](./skills-reference.md#a-skills-commands-skillmd) covers importing, skills that read each other, and the programs a skill needs.
+
+### Install the vendor skill set
+
+Import every skill in the repository's `skills` folder. `--name` names the bundle; without it the name is the imported folder's. The pptx skill installs Node packages when it runs, so its scripts are let through to the npm registry:
+
+```bash
+motet bundle init vendor-skills --name vendor-skills --type skills --from "https://github.com/anthropics/skills#skills" --network hosts:registry.npmjs.org
+```
+
+The command prints each skill it imported with its license; read the licenses before you offer the skills to anyone else. The import writes `config/exec.yaml` with the `code` stack, which carries Node, LibreOffice, Poppler and pandoc. It does not add the Python packages the document skills' scripts import. Name them in `exec/requirements.txt`:
+
+```text
+pypdf>=7.2,<8
+pdfplumber>=0.11,<0.12
+pdf2image>=1.17,<2
+Pillow>=13,<14
+defusedxml>=0.7.1,<0.8
+lxml>=6,<7
+openpyxl>=3.1.5,<4
+python-pptx>=1.0.2,<2
+python-docx>=1.2,<2
+markitdown[pptx,docx,xlsx]>=0.1.8,<0.2
+PyYAML>=6.0.2,<7
+```
+
+and point `config/exec.yaml` at the file:
+
+```yaml
+base_image_stack: code
+requirements_path: exec/requirements.txt
+network:
+  hosts: [registry.npmjs.org]
+```
+
+Then check and publish as for any skills bundle, and list what is loaded:
+
+```bash
+motet bundle check vendor-skills
+motet deploy dir-deploy vendor-skills
+motet skills list
+```
+
+Lint warns about the vendor scripts that start programs or open sockets; the warnings do not stop the publish. The built-in agent sees the skills at once (`vendor-skills.pdf`, `vendor-skills.xlsx` and the rest); an agent you publish names the ones it uses.
 
 ## The limits
 
