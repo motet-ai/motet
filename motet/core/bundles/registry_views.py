@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 
 Description:
     What the deployer, the workers and the API read from the bundle
@@ -65,6 +65,8 @@ Notes:
       ``catalogs``) raises an ``ASLEEP`` answer instead: for a writer of
       the tenant's own projections, which must not write the platform's
       shared installs alone as the tenant's.
+    - ``every_entry`` lists every organization's installs from the record,
+      asleep organizations included.
 """
 
 from __future__ import annotations
@@ -477,6 +479,23 @@ def entries(redis_client: Any, tenant_id: Optional[str] = None, *, with_catalog:
     return out
 
 
+def every_entry() -> List[Dict[str, Any]]:
+    """Every organization's installs, one entry with its catalog per organization and bundle.
+
+    Read from the record in one query, so an organization whose Valkey
+    sleeps is listed and none is woken. ``owner`` is whose install it is; the
+    platform's own come under ``platform``, a shared one (``shared``)
+    beside each organization's copy of it.
+    """
+    from motet.core.bundles.bundle_record import get_bundle_record
+
+    out = []
+    for owner, raw_install, raw_package in get_bundle_record().all_installs():
+        install, package = InstallRecord(**raw_install), PackageRecord(**raw_package) if raw_package else None
+        out.append({**entry([owner], install, package), "catalog": catalog_of([owner], install, package)})
+    return out
+
+
 def _with_catalog(found: Dict[str, Any], package: Optional[PackageRecord]) -> Dict[str, Any]:
     return {**found, "catalog": dict(package.catalog) if package is not None else {}}
 
@@ -494,9 +513,11 @@ def entry_of(
     return _with_catalog(found, package) if with_catalog else found
 
 
-def entry_for(redis_client: Any, bundle_id: str, tenant_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """The entry of ``bundle_id`` as this process, or ``tenant_id``, sees it; None when it is not installed."""
-    for found in entries(redis_client, tenant_id):
+def entry_for(redis_client: Any, bundle_id: str, tenant_id: Optional[str] = None, *,
+              own: bool = False) -> Optional[Dict[str, Any]]:
+    """The entry of ``bundle_id`` as this process, or ``tenant_id``, sees it; None when it is not installed.
+    ``own`` as for ``installs``."""
+    for found in entries(redis_client, tenant_id, own=own):
         if found["bundle_id"] == bundle_id:
             return found
     return None
@@ -679,6 +700,34 @@ def worker_states(redis_client: Any, bundle_ids: Iterable[str], tenant_id: Optio
                 held = _bundle_state(report, bundle_id)
                 if held is not None:
                     state[worker_id] = held
+    return states
+
+
+def every_worker_state(redis_client: Any, bundles: Iterable[Tuple[str, str]]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """``worker_state`` for each (owner, bundle id), from the owner's own registry.
+
+    A sweep, as ``_worker_state``: an owner whose Valkey sleeps runs no
+    worker, so it is skipped and never woken. Each report is read once.
+    """
+    from motet.core.distributed.tenant_valkey_sleep import awake_only, skipped_tenant, sweeping
+
+    states: Dict[Tuple[str, str], Dict[str, Any]] = {key: {} for key in bundles}
+    workers = live_workers()
+    with sweeping():
+        for owner in awake_only(sorted({owner for owner, _bundle_id in states})):
+            try:
+                held_reports = reports(redis_client, owner, workers)
+            except Exception as exc:
+                if skipped_tenant(exc, what="bundle_worker_state", tenant_id=owner):
+                    continue
+                raise
+            for (state_owner, bundle_id), state in states.items():
+                if state_owner != owner:
+                    continue
+                for worker_id, report in held_reports.items():
+                    held = _bundle_state(report, bundle_id)
+                    if held is not None:
+                        state[worker_id] = held
     return states
 
 

@@ -209,4 +209,4 @@ api_key = motet.vault.get_api_key("weather")
 
 Model provider keys are the exception: no code reads them. Call models through
 `motet.models` (or `core.model_inference`), which use the organization's own
-key from the Providers tab, or the platform's when its policy allows.
+key from **Model keys** in Manage, or the platform's when its policy allows.

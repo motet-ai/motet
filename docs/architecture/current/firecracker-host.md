@@ -67,6 +67,9 @@ the confirmed generation, with `volume_seal_pending` the one going up;
 without a key nothing is pushed and the answer says `no_key`; the volume named, or else the one the version pairs with,
 is planned before anything is queued, a version carries it at that generation, and the answer's `volume_push` names it;
 a push while that version is still queued with its key answers the version's generation and queues nothing more),
+`POST /shelf/pull` (`volume_id`, the `snapshot_id` saved on it, `alias`, `shelf_key`, `volume_seal_gen`, `volume_seal_pending`:
+fetches both from the bucket and starts nothing, what a move asks its target for; refused while a seat here holds the volume;
+a version that cannot be had leaves the volume fetched alone),
 `POST /tenant-valkey/handoff` (`tenant_id`, `asleep`, and `password` for an asleep one: a tenant Valkey sleeps
 here, moved here or missing since a reboot, or it left; refused while it runs here; the answer's `gateway` is this host's gateway address),
 `POST /shelf/drop-cache` (the page cache of the versions whose alias

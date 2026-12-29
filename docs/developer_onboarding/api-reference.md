@@ -107,6 +107,7 @@ Details for a given resource live in the corresponding topic (e.g. [Artifacts](.
 | 422 / 500 | `command_failed` | `POST /api/v1/commands/{type}/execute`: the command raised. `detail` is `"<Type>: <message>"`, `error_type` the exception type (422 for `ValueError`, `ValidationError`, `TypeError`, `KeyError`); `command_type`, `task_id` and `result` are included |
 | 500 | `record_unreadable` | Data the request needs is stored but could not be decrypted; an operator has to act (nothing is reported as missing) |
 | 429 | `budget_exceeded` | A spending limit refused a model call: the organization's daily or monthly limit, or your own per-person limit. The message names which, its amount and when it resets (00:00 UTC, or the 1st of the month); a tenant admin can raise it |
+| 409 | `model_key_needed` | A model call has no key it may use: none is set for the provider, or the organization's allowance for the platform's keys is used up. The message says which, and where an admin adds one |
 | 500 | `turn_failed`, `internal_error` | The work failed |
 | 400 | `invalid_request` | `/api/v1/chat`: the request cannot run as sent (Continue without `conversation_id`, an agent not allowed on the surface, an override with an invalid value) |
 | 409 | `turn_running` | `/api/v1/chat`: a turn is running in the conversation and the message cannot join it, or `if_running` is `refuse`. `task_id` names the turn |

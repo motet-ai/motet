@@ -115,6 +115,7 @@ The executor tags every error result with `error_code` (`DispatchErrorCode` in `
 | `admin_access_off` | 403 | no | an admin's read of another person's content refused because the organization's `admin_data_access` is `off` ([privacy.md](./privacy.md)) |
 | `reason_needed` | 403 | no | an admin's read of another person's content needs an open case that covers them or a reason of 5 to 500 characters |
 | `budget_exceeded` | 429 | no | a spending limit refused a model call: the organization's daily or monthly limit, or the calling principal's own ([cost.md](./cost.md)); `message` names the limit, its amount and when it resets |
+| `model_key_needed` | 409 | no | a model call was refused for want of a key (`ProviderKeyRefused` `no_key`, `platform_not_allowed`, `allowance_exhausted`); `message` is the refusal's own, found in the failure's text by `MODEL_KEY_REFUSAL_RE` |
 | `turn_failed` / `internal_error` | 500 | no | anything else |
 | `unavailable` | 503 | yes, 15 s | a backing command failed without a more specific code; a tenant wake failed (`tenant_wake_failed`); the platform worker lacks a platform command |
 | `invalid_request` | 400 | no | chat: the request cannot run as sent (Continue without a conversation, an agent not allowed on the surface, an invalid override, a WebSocket message that is not a valid request body) |

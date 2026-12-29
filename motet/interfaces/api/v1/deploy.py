@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-23
+Last Modified: 2026-12-28
 
 Description:
     REST API for bundle-based deployment. Replaces the single-command
@@ -132,7 +132,7 @@ from ..shared.auth import (
     require_tenant_access,
 )
 from ..shared.errors import public_http_error
-from ..shared.platform_actions import note_platform_action
+from ..shared.platform_actions import ALL_TENANTS, note_platform_action
 from motet.core.commands.public_errors import PublicErrorCode, public_error
 from motet.core.security.record_errors import RecordUnreadable
 from ....core.types import Principal
@@ -155,7 +155,12 @@ class BundleTargetingRequest(BaseModel):
 
     worker_ids: List[str] = Field(default_factory=list, description="Specific worker IDs to target", json_schema_extra={"example": []})
     project_ids: List[str] = Field(default_factory=list, description="Restrict bundle visibility to these projects", json_schema_extra={"example": ["sales"]})
-    tenant_ids: List[str] = Field(default_factory=list, description="Restrict bundle visibility to these tenants", json_schema_extra={"example": []})
+    tenant_ids: List[str] = Field(
+        default_factory=list,
+        description=("The tenants the bundle is installed for; '*' alone for every tenant. A platform admin must name "
+                     "one or the other; a tenant's admin publishes for its own tenant and may leave it out"),
+        json_schema_extra={"example": ["acme"]},
+    )
 
 
 class DeployRequest(BaseModel):
@@ -164,7 +169,8 @@ class DeployRequest(BaseModel):
     repo_url: str = Field(..., description="Git repository URL", json_schema_extra={"example": "https://github.com/org/repo"})
     branch: str = Field(..., description="Branch, tag, or commit SHA to deploy", json_schema_extra={"example": "main"})
     path: str = Field(..., description="Path within repo conforming to worker install format", json_schema_extra={"example": "extensions/sales"})
-    targeting: Optional[BundleTargetingRequest] = Field(None, description="Worker/project/tenant selector")
+    targeting: Optional[BundleTargetingRequest] = Field(
+        None, description="Who the bundle is installed for (tenant_ids; required of a platform admin), and worker and project selectors")
     repo_creds_path: Optional[str] = Field(None, description="Vault credential key for a private repo (`vault://` prefix optional), read from the caller's own vault: the platform's for a platform admin, the tenant's for its admin or service account (a row the tenant shares, or the asker's own); its `token`, `access_token`, `api_key` or `key` field is the token git sends to an https:// repo_url", json_schema_extra={"example": "vault://deploy/github-token"})
     interactive: bool = Field(
         default=False,
@@ -211,7 +217,8 @@ class HotDeployRequest(BaseModel):
         description="Shared local path to bundle root as seen by workers",
         json_schema_extra={"example": "/app/motet-sdk/examples/bundles/hello-world"},
     )
-    targeting: Optional[BundleTargetingRequest] = Field(None, description="Worker/project/tenant selector")
+    targeting: Optional[BundleTargetingRequest] = Field(
+        None, description="Who the bundle is installed for (tenant_ids; required of a platform admin), and worker and project selectors")
     lint: bool = Field(
         default=False,
         description="Run lint before hot reload (default false for speed)",
@@ -329,20 +336,49 @@ def _deploy_scope(principal: Principal, tenant_id: Optional[str]) -> Optional[st
     return own
 
 
-def _scoped_targeting(principal: Principal, targeting: Any) -> Any:
-    """A product tenant's admin publishes for its own tenant: the targeting names it and no other."""
-    scope = _deploy_scope(principal, None)
-    if scope is None:
-        for named in getattr(targeting, "tenant_ids", None) or []:
-            note_platform_action(principal, str(named))
-        return targeting
+# In ``targeting.tenant_ids``: every tenant, said out loud.
+EVERY_TENANT = "*"
+
+
+def _scoped_targeting(principal: Principal, targeting: Any, *, publishes: bool = True) -> Any:
+    """Who a publish installs for: a tenant's admin publishes for its own tenant, a platform admin says for whom.
+
+    A platform admin's publish that names no tenant is refused (422), so a
+    bundle never reaches every tenant by omission; ``*`` alone is every
+    tenant, passed on as a targeting that names none. A preview
+    (``publishes`` False) installs nothing, so it need not say.
+    """
     from motet.core.bundles.deploy_models import BundleTargeting
 
-    named = [normalize_tenant_id(t) for t in (getattr(targeting, "tenant_ids", None) or []) if normalize_tenant_id(t)]
+    scope = _deploy_scope(principal, None)
+    asked = [str(t).strip() for t in getattr(targeting, "tenant_ids", None) or [] if str(t).strip()]
+    selectors = targeting.model_dump() if targeting is not None else {}
+    if scope is None:
+        if not asked and not publishes:
+            return targeting
+        if not asked:
+            raise HTTPException(
+                status_code=422,
+                detail=("Say which organizations the bundle is for: targeting.tenant_ids names them, or is [\"*\"] for "
+                        "every organization (motet deploy: --tenant-id acme, or --tenant-id '*')"),
+            )
+        if EVERY_TENANT in asked:
+            if len(asked) > 1:
+                raise HTTPException(status_code=422, detail="targeting.tenant_ids is '*' alone or a list of tenants, not both")
+            return BundleTargeting(**{**selectors, "tenant_ids": []})
+        for named_tenant in asked:
+            note_platform_action(principal, named_tenant)
+        return targeting
+
+    named = [normalize_tenant_id(t) for t in asked if normalize_tenant_id(t)]
     if named and named != [scope]:
         raise HTTPException(status_code=403, detail=f"A tenant's admin deploys for its own tenant ('{scope}') only")
-    selectors = targeting.model_dump() if targeting is not None else {}
     return BundleTargeting(**{**selectors, "tenant_ids": [scope]})
+
+
+def _installed_for(targeting: Any) -> List[str]:
+    """The tenants a publish was for, as its answer names them: ``*`` for every tenant."""
+    return list(targeting.tenant_ids) or [EVERY_TENANT]
 
 
 def _publisher_scope(principal: Principal, publisher: Optional[str]) -> str:
@@ -396,6 +432,37 @@ def _tenants_named(principal: Principal, tenant_id: Optional[str]) -> List[str]:
     """The tenants an action is limited to: the one the caller acts for, or none for every owner."""
     scope = _deploy_scope(principal, tenant_id)
     return [scope] if scope else []
+
+
+def _asleep(tenant: str) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail=f"'{tenant}' is asleep, and looking at it does not wake it. To wake it: motet seats ensure {tenant}",
+    )
+
+
+def _require_awake(tenant: Optional[str]) -> None:
+    """409 when ``tenant`` sleeps and this request is not its own work (a platform admin's read of another tenant).
+
+    Its installs are in its own Valkey: a read that went on would list it
+    without them, or say a bundle is not installed. Its own people's
+    requests wake it and are never refused here.
+    """
+    from motet.core.distributed.tenant_valkey_sleep import asleep_not_woken
+
+    if tenant and normalize_tenant_id(tenant) in asleep_not_woken():
+        raise _asleep(tenant)
+
+
+def _read_failed(exc: Exception, tenant: Optional[str], what: str) -> HTTPException:
+    """The answer for a failed read of ``tenant``: 409 when it fell asleep meanwhile, else 500 with the reason."""
+    from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
+
+    if tenant and is_asleep_error(exc):
+        return _asleep(tenant)
+    logger.error("deploy_read_failed", what=what, tenant=tenant, error=str(exc), error_type=type(exc).__name__,
+                 exc_info=True)
+    return HTTPException(status_code=500, detail=f"Failed to {what}: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -713,6 +780,7 @@ async def deploy_bundle_endpoint(
                 "skipped_workers": data_out.get("skipped_workers", []),
                 # The names the version depends on that an organization it was installed for does not run.
                 "missing_dependencies": data_out.get("missing_dependencies") or {},
+                "installed_for": _installed_for(data.targeting),
             },
         )
     except HTTPException:
@@ -776,6 +844,7 @@ async def hot_deploy_bundle_endpoint(
                 "skipped_workers": data_out.get("skipped_workers", []),
                 # The names the version depends on that an organization it was installed for does not run.
                 "missing_dependencies": data_out.get("missing_dependencies") or {},
+                "installed_for": _installed_for(data.targeting),
             },
         )
     except HTTPException:
@@ -817,7 +886,11 @@ UPLOAD_MAX_BYTES = 100 * 1024 * 1024
 )
 async def deploy_upload_endpoint(
     bundle: UploadFile = File(..., description="Zip file of the bundle directory (manifest.yaml at root)"),
-    targeting: Optional[str] = Form(None, description="Optional JSON object: { worker_ids?, project_ids?, tenant_ids? }"),
+    targeting: Optional[str] = Form(
+        None,
+        description=("JSON object: { tenant_ids?, project_ids?, worker_ids? }. A platform admin names the tenants "
+                     "it is installed for in tenant_ids, or ['*'] for every tenant (422 without)"),
+    ),
     publisher: Optional[str] = Form(None, description="The registry the package is published into (see POST /api/v1/deploy)"),
     available_to: Optional[str] = Form(
         None,
@@ -876,6 +949,7 @@ async def deploy_upload_endpoint(
                 "skipped_workers": data_out.get("skipped_workers", []),
                 # The names the version depends on that an organization it was installed for does not run.
                 "missing_dependencies": data_out.get("missing_dependencies") or {},
+                "installed_for": _installed_for(data.targeting),
             },
         )
     except HTTPException:
@@ -976,7 +1050,8 @@ async def _skills_import_data(
         zip_b64=zip_b64, archive_name=archive_name, name=name.strip(), namespace=namespace.strip(),
         version=version.strip() or "1.0.0", network=network.strip() or "none", description=description.strip(),
         preview=preview, source_digest=source_digest.strip(), caller_tenant=caller_tenant,
-        targeting=_scoped_targeting(principal, targeting_obj), publisher=_publisher_scope(principal, publisher),
+        targeting=_scoped_targeting(principal, targeting_obj, publishes=not preview),
+        publisher=_publisher_scope(principal, publisher),
         available_to=[t.strip() for t in (available_to or "").split(",") if t.strip()],
     )
 
@@ -1070,7 +1145,11 @@ async def skills_import_endpoint(
     version: str = Form("1.0.0", description="The bundle's version"),
     network: str = Form("none", description="none, open, or hosts:a.example.com,..."),
     description: str = Form("", description="The bundle's description"),
-    targeting: Optional[str] = Form(None, description="Optional JSON object: { worker_ids?, project_ids?, tenant_ids? }"),
+    targeting: Optional[str] = Form(
+        None,
+        description=("JSON object: { tenant_ids?, project_ids?, worker_ids? }. A platform admin names the tenants "
+                     "it is installed for in tenant_ids, or ['*'] for every tenant (422 without)"),
+    ),
     publisher: Optional[str] = Form(None, description="The registry the package is published into"),
     available_to: Optional[str] = Form(None, description="Comma-separated tenants that may install it; '*' for all"),
     principal: Principal = Depends(get_current_principal),
@@ -1097,6 +1176,7 @@ async def skills_import_endpoint(
             "skipped_workers": data_out.get("skipped_workers", []),
             # The names the version depends on that an organization it was installed for does not run.
             "missing_dependencies": data_out.get("missing_dependencies") or {},
+            "installed_for": _installed_for(data.targeting),
         })
     except HTTPException:
         raise
@@ -1181,6 +1261,7 @@ async def validate_bundle_endpoint(
         200: {"description": "Packages available to the tenant"},
         401: {"description": "Unauthorized"},
         403: {"description": "Not an admin, or another tenant named"},
+        409: {"description": "The tenant named is asleep; a read does not wake it"},
     },
 )
 async def list_packages(
@@ -1193,7 +1274,11 @@ async def list_packages(
 
     scope = _deploy_scope(principal, tenant_id)
     redis_client = get_sync_redis_client()
-    packages = await asyncio.to_thread(views.package_listing, redis_client, scope)
+    _require_awake(scope)
+    try:
+        packages = await asyncio.to_thread(views.package_listing, redis_client, scope)
+    except Exception as e:
+        raise _read_failed(e, scope, "list packages") from e
     return JSONResponse({"tenant_id": scope, "packages": packages, "total": len(packages)})
 
 
@@ -1210,6 +1295,7 @@ async def list_packages(
         400: {"description": "No tenant named"},
         401: {"description": "Unauthorized"},
         403: {"description": "Not an admin, or another tenant named"},
+        409: {"description": "The tenant named is asleep; a read does not wake it"},
     },
 )
 async def list_namespaces(
@@ -1223,7 +1309,11 @@ async def list_namespaces(
     scope = _deploy_scope(principal, tenant_id)
     if not scope:
         raise HTTPException(status_code=400, detail="Name a tenant: tenant_id")
-    namespaces = await asyncio.to_thread(namespaces_of_tenant, get_sync_redis_client(), scope)
+    _require_awake(scope)
+    try:
+        namespaces = await asyncio.to_thread(namespaces_of_tenant, get_sync_redis_client(), scope)
+    except Exception as e:
+        raise _read_failed(e, scope, "list namespaces") from e
     return JSONResponse({"tenant_id": scope, "namespaces": namespaces, "total": len(namespaces)})
 
 
@@ -1348,18 +1438,51 @@ async def withdraw_bundle_endpoint(
             "status": data_out.get("deploy_status", "withdrawn"),
             "running": data_out.get("running", []),
             "copies_removed": data_out.get("copies_removed", []),
+            "copies_kept": data_out.get("copies_kept", []),
         },
     )
+
+
+def _every_listed(redis_client: Any, bundles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The listing's rows over every organization: one per install, ``tenant_id`` naming whose it is."""
+    from motet.core.bundles.dependencies import declared
+    from motet.core.bundles.registry_views import bundle_state, every_worker_state
+    from .bundles import needs_setup
+
+    states = every_worker_state(redis_client, [(b["owner"], b["bundle_id"]) for b in bundles])
+    installed: Dict[str, set] = {}
+    for b in bundles:
+        installed.setdefault(b["owner"], set()).add(b["bundle_id"])
+    rows = []
+    for b in bundles:
+        owner, bundle_id, catalog = b["owner"], b["bundle_id"], b["catalog"]
+        worker_state = states[(owner, bundle_id)]
+        rows.append({
+            **b,
+            "tenant_id": owner,
+            "catalog": _catalog_view(catalog, publisher=str(b.get("publisher") or ""), tenant=owner),
+            "worker_state": worker_state,
+            **bundle_state(worker_state, str(b.get("bundle_version") or "")),
+            **needs_setup(owner, bundle_id, catalog),
+            "seats": _listed_seats(catalog, b.get("seats")),
+            "missing_dependencies": [name for name in declared(catalog) if name not in installed[owner]],
+        })
+    return rows
 
 
 @router.get(
     "",
     summary="List deployed bundles",
-    description="Returns the bundles installed for a tenant: its own installs and the platform's shared ones.",
+    description=(
+        "Returns the bundles installed for a tenant: its own installs and the platform's shared ones. A platform "
+        "admin's tenant_id=__all__ returns every tenant's installs, one entry per tenant and bundle, with "
+        "tenant_id naming whose it is."
+    ),
     responses={
         200: {"description": "List of deployed bundles"},
         401: {"description": "Unauthorized"},
         403: {"description": "Foreign tenant_id or project_id without global scope"},
+        409: {"description": "The tenant named is asleep; a read does not wake it"},
     },
 )
 async def list_bundles(
@@ -1374,7 +1497,9 @@ async def list_bundles(
         None,
         description=(
             "Visibility filter by tenant_id. Omitted uses the authenticated "
-            "principal's tenant. A different tenant requires global tenant access."
+            "principal's tenant. A different tenant requires global tenant access. "
+            "__all__ lists every tenant's installs for a platform admin, and the "
+            "caller's own for anyone else."
         ),
     ),
     worker_id: Optional[str] = Query(None, description="Filter by worker_id in targeting"),
@@ -1394,20 +1519,32 @@ async def list_bundles(
     ``missing_dependencies`` names the packages its version depends on that
     the tenant does not run.
     """
+    authorized_tenant: Optional[str] = None
     try:
         from ....core.distributed.redis_manager import get_sync_redis_client
         from motet.core.bundles.bundle_catalog import _get_catalog
         from motet.core.bundles.bundle_registry_ops import _list_all_bundles
+        from motet.core.bundles import registry_views
         from motet.core.bundles.dependencies import missing_dependencies
         from motet.core.bundles.registry_views import bundle_state, worker_states
         from .bundles import needs_setup
 
         redis_client = get_sync_redis_client()
-        authorized_tenant = require_tenant_access(principal, tenant_id)
         platform_admin = is_platform_admin(principal)
         authorized_project = (project_id or "").strip() or None
+        if (tenant_id or "").strip() == ALL_TENANTS:
+            if platform_admin:
+                every = await asyncio.to_thread(registry_views.every_entry)
+                listed = await asyncio.to_thread(_every_listed, redis_client, every)
+                if authorized_project:  # no projects named is every project
+                    listed = [b for b in listed
+                              if authorized_project in (b["targeting"]["project_ids"] or [authorized_project])]
+                return JSONResponse({"bundles": listed, "total": len(listed)})
+            tenant_id = None  # anyone else's "every tenant" is its own
+        authorized_tenant = require_tenant_access(principal, tenant_id)
+        _require_awake(authorized_tenant)
         # The tenant's own installs and the platform's shared ones.
-        bundles = _list_all_bundles(redis_client, tenant_id=authorized_tenant)
+        bundles = _list_all_bundles(redis_client, tenant_id=authorized_tenant, own=True)
 
         # Apply visibility filters. Empty targeting still matches (global).
         def _targeting(b: Dict[str, Any]) -> Dict[str, Any]:
@@ -1460,8 +1597,7 @@ async def list_bundles(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("list_bundles_failed", error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to list bundles: {e}")
+        raise _read_failed(e, authorized_tenant, "list bundles") from e
 
 
 @router.get(
@@ -1472,6 +1608,7 @@ async def list_bundles(
         200: {"description": "Deploy job status"},
         401: {"description": "Unauthorized"},
         404: {"description": "Bundle or job not found"},
+        409: {"description": "The tenant named is asleep; a read does not wake it"},
     },
 )
 async def get_deploy_status(
@@ -1491,13 +1628,15 @@ async def get_deploy_status(
 
     Status values: publishing | propagating | complete | no_change | degraded | failed
     """
+    authorized_tenant: Optional[str] = None
     try:
         from ....core.distributed.redis_manager import get_sync_redis_client
         from motet.core.bundles.bundle_registry_ops import _get_registry_entry
 
         redis_client = get_sync_redis_client()
         authorized_tenant = require_tenant_access(principal, tenant_id)
-        entry = _get_registry_entry(redis_client, bundle_id, tenant_id=authorized_tenant)
+        _require_awake(authorized_tenant)
+        entry = _get_registry_entry(redis_client, bundle_id, tenant_id=authorized_tenant, own=True)
 
         if not entry:
             raise HTTPException(
@@ -1550,8 +1689,7 @@ async def get_deploy_status(
     except HTTPException:
         raise
     except Exception as e:
-        logger.error("get_deploy_status_failed", bundle_id=bundle_id, error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get status: {e}")
+        raise _read_failed(e, authorized_tenant, f"get the status of {bundle_id}") from e
 
 
 @router.post(
@@ -2025,6 +2163,7 @@ async def get_bundle_package(
         200: {"description": "Deploy history, with the people its entries name"},
         401: {"description": "Unauthorized"},
         404: {"description": "Bundle not found"},
+        409: {"description": "The tenant named is asleep; a read does not wake it"},
     },
 )
 async def get_bundle_history(
@@ -2039,6 +2178,7 @@ async def get_bundle_history(
     principal: Principal = Depends(get_current_principal),
 ) -> JSONResponse:
     """Return deploy history entries for a bundle, with a name for each person an entry names."""
+    tenant: Optional[str] = None
     try:
         from ....core.distributed.redis_manager import get_sync_redis_client
         from motet.core.bundles.bundle_registry_ops import _get_bundle_history
@@ -2046,6 +2186,7 @@ async def get_bundle_history(
 
         redis_client = get_sync_redis_client()
         tenant = require_tenant_access(principal, tenant_id)
+        _require_awake(tenant)
         history = _get_bundle_history(redis_client, bundle_id, tenant_id=tenant)
         names = await resolve_principals([tenant] if tenant else None, (row.get("by") for row in history))
 
@@ -2053,6 +2194,7 @@ async def get_bundle_history(
             "bundle_id": bundle_id, "history": history, "total": len(history),
             "principals": {pid: label.model_dump(mode="json") for pid, label in names.items()},
         })
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error("get_bundle_history_failed", bundle_id=bundle_id, error=str(e), exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get history: {e}")
+        raise _read_failed(e, tenant, f"get the history of {bundle_id}") from e

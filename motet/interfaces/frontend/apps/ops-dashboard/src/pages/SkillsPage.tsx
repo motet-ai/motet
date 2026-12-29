@@ -18,7 +18,7 @@
  *     links to that package on the Bundles page's Packages tab, where its
  *     version is changed or it is uninstalled.
  *
- * Last Modified: 2026-11-12
+ * Last Modified: 2026-12-28
  */
 import { useMemo, useState } from "react";
 import { Alert, Button, Card, Input, Space, Table, Tag, Tooltip, Typography } from "antd";
@@ -359,6 +359,7 @@ export function SkillsPage({ scope }: SkillsPageProps) {
       <AddSkillsModal
         open={addSkillsOpen}
         tenantId={targetTenant}
+        platformAdmin={actor.isPlatform}
         onClose={() => setAddSkillsOpen(false)}
         onPublished={(result) => {
           setAddSkillsOpen(false);

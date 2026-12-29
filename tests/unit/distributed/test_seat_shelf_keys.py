@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 
 Description:
     The platform's half of sealing a seat's warm snapshot in the bucket: one
@@ -303,6 +303,28 @@ def test_a_moves_push_is_sealed_under_the_records_key(service: Any, registry: An
     registry.record_start("workspace_2", role="workspace", tenant_id="acme", host_id="fc-host-1", fields={"volume_id": "ws-2"})
     backend.push_snapshot("", volume_id="ws-2", wait_seconds=1.0, record=registry.get("workspace_2"))
     assert "shelf_key" not in wire["bodies"][-1]
+
+
+def test_a_moves_target_is_asked_to_fetch_under_the_records_key_and_the_confirmed_generation(
+        service: Any, registry: Any, wire: Dict[str, Any]) -> None:
+    grant = sk.mint("acme", "valkey|acme|valkey_acme", service=service)
+    registry.record_start("valkey_acme", role="valkey", tenant_id="acme", host_id="fc-host-1",
+                          fields={"volume_id": "valkey_acme", sk.SHELF_KEY_FIELD: grant.stored()})
+    registry.record_release("valkey_acme", "stopped")
+    record = registry.get("valkey_acme")
+    target = FirecrackerSeatBackend("http://kvm2:9400")
+    target.registry_host_id = "fc-host-2"
+    asked = len(wire["bodies"])
+    # Nothing confirmed in the bucket: there is no newest copy to fetch, and the host is not asked.
+    assert target.pull_ahead("", volume_id="valkey_acme", record=record, wait_seconds=5.0)["note"] == "nothing_to_pull"
+    assert len(wire["bodies"]) == asked
+    sk.note_volume_push(registry, "valkey_acme", "queued", 3, seat_id="valkey_acme", host_id="fc-host-1")
+    sk.confirm_volume_seal(registry, "valkey_acme", 3, seat_id="valkey_acme")
+    wire["response"] = {"success": True, "volume": "present"}
+    assert target.pull_ahead("v-1", volume_id="valkey_acme", record=record, wait_seconds=5.0)["success"]
+    body = wire["bodies"][-1]
+    assert (body["snapshot_id"], body["volume_id"], body["alias"]) == ("v-1", "valkey_acme", "valkey-valkey_acme")
+    assert body["volume_seal_gen"] == 3 and body["shelf_key"]["key_id"] == grant.key_id
 
 
 def test_a_bucket_manifests_seal_rebuilds_the_records_key(service: Any) -> None:

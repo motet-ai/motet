@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-23
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Typed fetch helpers for the bundle install screen on the Bundles page,
@@ -442,6 +442,8 @@ export interface DeployResult {
   reason?: string;
   running?: string[];
   copies_removed?: string[];
+  /** A withdrawal: the tenants whose unused copy stays, because their data store did not wake. */
+  copies_kept?: string[];
 }
 
 export interface Identity {

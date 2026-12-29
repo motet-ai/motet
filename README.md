@@ -30,7 +30,7 @@ These are stack defaults rather than library defaults. On the local Compose stac
 
 The whole stack runs on Docker (`motet local up`): on your machine for development and evaluation, and it is the stack you host yourself. Running Motet for your own company is allowed under the FSL; offering it to others as a service is not. On Docker each organization's seats are containers, not virtual machines, and the Valkey gateway, the egress policy and user grants stay at their code defaults until you turn them on ([Deploying](#deploying)). A production setup of your own (TLS, backups, upgrades) is yours to build; it is not documented.
 
-Python 3.14, [uv](https://docs.astral.sh/uv/), Docker and a C compiler (Xcode Command Line Tools, or `build-essential`) required. Put `MOTET_OPENAI_API_KEY` in `.env` before `local up`. Details: [Quick Start](docs/developer_onboarding/quick-start-guide.md#model-api-key).
+Python 3.14, [uv](https://docs.astral.sh/uv/), Docker and a C compiler (Xcode Command Line Tools, or `build-essential`) required. Put `MOTET_ANTHROPIC_API_KEY` in `.env` before `local up`: the default model is Claude Haiku 5.5. [`.env.example`](.env.example) lists the other providers' names. Details: [Quick Start](docs/developer_onboarding/quick-start-guide.md#model-api-key).
 
 ```bash
 uv sync && source .venv/bin/activate   # runtime + SDK from uv.lock, editable

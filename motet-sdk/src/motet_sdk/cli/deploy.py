@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-09
+Last Modified: 2026-12-28
 
 Description:
     CLI for bundle deployment — one-to-one with /api/v1/deploy.
@@ -75,6 +75,18 @@ from ._output import CliError, emit_json, json_option, name_value_pairs
 UPLOAD_MAX_BYTES = 100 * 1024 * 1024  # 100MB, matches API limit
 
 
+# Who a publish installs the bundle for (git-deploy, dir-deploy and bundle hot-deploy).
+INSTALL_FOR_HELP = ("The organization to install it for (repeatable), or '*' for every one. A platform admin names it; "
+                    "anyone else publishes for their own")
+
+
+def say_installed_for(result: dict) -> None:
+    """Name the organizations a publish installed the bundle for, as the platform answered."""
+    tenants = [str(t) for t in result.get("installed_for") or []]
+    if tenants:
+        click.echo(f"   installed for: {'every organization' if tenants == ['*'] else ', '.join(tenants)}")
+
+
 def runtime_text(row: dict) -> str:
     """A hosted version's runtime, SDK and interface version as one phrase; "" for a version without a runtime."""
     runtime = row.get("runtime")
@@ -99,6 +111,7 @@ def deploy_group() -> None:
 @click.option("--path", required=True, help="Path within repo (bundle root)")
 @click.option("--interactive", is_flag=True, help="Create deployment conversation for persona/narration")
 @click.option("--publisher", help="The registry to publish into (a platform admin; a tenant's admin publishes into its own)")
+@click.option("--tenant-id", "tenant_ids", multiple=True, help=INSTALL_FOR_HELP)
 @click.option("--available-to", "available_to", multiple=True,
               help="A tenant that may install the version (repeatable), or '*' for every tenant")
 @api_url_option()
@@ -108,13 +121,15 @@ def git_deploy_cmd(
     path: str,
     interactive: bool,
     publisher: Optional[str],
+    tenant_ids: tuple,
     available_to: tuple,
     api_url: str,
 ) -> None:
     """POST /api/v1/deploy — deploy from git (clone on server)."""
     url = f"{api_url.rstrip('/')}/api/v1/deploy"
     payload = {"repo_url": repo_url, "branch": branch, "path": path, "interactive": interactive,
-               "available_to": list(available_to), **({"publisher": publisher} if publisher else {})}
+               "available_to": list(available_to), **({"publisher": publisher} if publisher else {}),
+               **({"targeting": {"tenant_ids": list(tenant_ids)}} if tenant_ids else {})}
     headers = get_api_headers()
     response = api_request("POST", url, headers=headers, json=payload, timeout=120)
     result = response.json()
@@ -125,6 +140,7 @@ def git_deploy_cmd(
     click.echo(f"   bundle_id: {result.get('bundle_id', '')}")
     click.echo(f"   status: {result.get('status', '')}")
     click.echo(f"   status_url: {result.get('status_url', '')}")
+    say_installed_for(result)
     _say_missing_dependencies(result)
     if failed:
         raise SystemExit(1)
@@ -189,11 +205,13 @@ def _zip_bundle_root(root: Path) -> bytes:
     default=".",
 )
 @click.option("--publisher", help="The registry to publish into (a platform admin; a tenant's admin publishes into its own)")
+@click.option("--tenant-id", "tenant_ids", multiple=True, help=INSTALL_FOR_HELP)
 @click.option("--available-to", "available_to", multiple=True,
               help="A tenant that may install the version (repeatable), or '*' for every tenant")
 @json_option(help="Print the publish result as JSON (bundle_version for a later install)")
 @api_url_option()
-def dir_deploy_cmd(path: str, publisher: Optional[str], available_to: tuple, as_json: bool, api_url: str) -> None:
+def dir_deploy_cmd(path: str, publisher: Optional[str], tenant_ids: tuple, available_to: tuple, as_json: bool,
+                   api_url: str) -> None:
     """Zip local bundle and POST /api/v1/deploy/upload (no git on server).
 
     The answer names the content version published (``bundle_version``);
@@ -216,6 +234,7 @@ def dir_deploy_cmd(path: str, publisher: Optional[str], available_to: tuple, as_
     headers = get_api_headers()
     files = {"bundle": ("bundle.zip", zip_bytes, "application/zip")}
     form = {**({"publisher": publisher} if publisher else {}),
+            **({"targeting": json.dumps({"tenant_ids": list(tenant_ids)})} if tenant_ids else {}),
             **({"available_to": ",".join(available_to)} if available_to else {})}
     response = api_request("POST", url, headers=headers, files=files, data=form or None, timeout=600)
     result = response.json()
@@ -230,6 +249,7 @@ def dir_deploy_cmd(path: str, publisher: Optional[str], available_to: tuple, as_
         click.echo(f"   bundle_version: {result.get('bundle_version', '')}")
         click.echo(f"   status: {result.get('status', '')}")
         click.echo(f"   status_url: {result.get('status_url', '')}")
+        say_installed_for(result)
         _say_missing_dependencies(result)
     if failed:
         raise SystemExit(1)
@@ -287,7 +307,7 @@ def list_cmd(
         workflows = catalog.get("workflows", [])
         worker_state = b.get("worker_state") or {}
         workers_loaded = list(worker_state.keys())
-        click.echo(f"  • {bid}")
+        click.echo(f"  • {bid}" + (f"  ({b['tenant_id']})" if b.get("tenant_id") else ""))
         click.echo(f"    version={ver}  status={status}" + (f"  ref={ref}" if ref else ""))
         click.echo(f"    catalog: {len(commands)} commands, {len(tools)} tools, {len(workflows)} workflows")
         if runtime_text(catalog):
@@ -714,6 +734,9 @@ def withdraw_cmd(bundle_id: str, bundle_version: str, publisher: str, reason: st
     click.echo(f"   still running it: {', '.join(running) if running else 'no tenant'}")
     if result.get("copies_removed"):
         click.echo(f"   copies removed from: {', '.join(result['copies_removed'])}")
+    if result.get("copies_kept"):
+        click.echo(f"   unused copies kept (their data store did not wake; the version still cannot be installed): "
+                   f"{', '.join(result['copies_kept'])}")
 
 
 @deploy_group.command("history")

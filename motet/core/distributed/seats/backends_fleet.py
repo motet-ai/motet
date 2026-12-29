@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-25
+Last Modified: 2026-12-28
 
 Description:
     The lifecycle backend for Firecracker hosts: one ``FirecrackerSeatBackend``
@@ -233,6 +233,8 @@ PLACEMENT_LOCK_KEY = scoped_lock_key(None, "seats:placement")
 _PLACEMENT_LOCK_WAIT_S = 2.0
 # A move asks its seats' hosts for their pushes at once, at most this many calls open (each waits for its own pushes).
 MOVE_PUSHES_AT_ONCE = 8
+# How long a move waits for its target to fetch the tenant's Valkey before it goes on without (seconds).
+MOVE_PULL_WAIT_S = 120.0
 # How long a start waits for the host with its volume's newest copy to upload it (seconds, more after a mass sleep).
 VOLUME_WAIT_S = 120.0
 # Uploads one reconcile pass asks a host for, of volumes whose seats died with it.
@@ -941,11 +943,13 @@ class FirecrackerSeatFleet:
         version it names (a workspace's or tenant Valkey's volume with it)
         and to wait for those pushes; a host waits for the pushes asked of
         it, not for other tenants'. Only when every record's push is in the
-        bucket are the records re-homed to the target, which pulls on the
-        wake; otherwise none is (``note: not_moved``, ``not_moved`` lists
+        bucket are the records re-homed to the target; otherwise none is (``note: not_moved``, ``not_moved`` lists
         them, ``errors`` says why), so a tenant's workers never end up on
         one host and its Valkey on another. A record retired while the pushes ran
-        has nothing left to wake and holds nothing back. Run again, the move finishes
+        has nothing left to wake and holds nothing back. The target fetches the
+        Valkey's files before it is handed the Valkey (``_pull_ahead``), so the
+        first login there waits for a restore and no download; the other
+        seats' files are pulled on their own wakes. Run again, the move finishes
         what is in the bucket by then. Without ``host_id`` the least loaded
         active host is the target.
         """
@@ -995,6 +999,7 @@ class FirecrackerSeatFleet:
         valkey = next((record for record, _push in plan if record.role == VALKEY.name), None)
         arrived: Dict[str, Any] = {}
         if not report["errors"] and valkey is not None:
+            report["valkey_pull"] = self._pull_ahead(registry, valkey, target.host_id, backends.get(target.host_id))
             arrived = self._hand_off_valkey(tenant_id, backends.get(target.host_id), asleep=True)
             if not arrived.get("success"):
                 report["errors"][valkey.seat_id] = f"its new host's gateway took no hand-off: {arrived.get('error') or arrived.get('note')}"
@@ -1031,6 +1036,35 @@ class FirecrackerSeatFleet:
             return report
         logger.info("seat_fleet_tenant_moved", tenant_id=tenant_id, target=target.host_id, moved=len(report["moved"]), errors=0)
         return report
+
+    def _pull_ahead(self, registry: SeatRegistry, record: SeatRecord, host_id: str, backend: Any) -> Dict[str, Any]:
+        """Have the move's target fetch the sleeping Valkey's version and volume now; what it answered.
+
+        A login its gateway holds waits 30 s for the wake, and a wake that
+        first downloads can take longer. A pull that fails or outlasts
+        ``MOVE_PULL_WAIT_S`` holds up nothing: the wake pulls what is missing.
+        """
+        if backend is None:
+            return {"success": False, "error": "its host is not registered"}
+        fresh = registry.get(record.seat_id) or record  # its pushes changed what is recorded of it
+        started = time.monotonic()
+        try:
+            answer: Dict[str, Any] = backend.pull_ahead(
+                fresh.snapshot_id if self._is_warm_version(fresh) else "", volume_id=volume_for(fresh), record=fresh,
+                wait_seconds=MOVE_PULL_WAIT_S)
+        except Exception as exc:  # its key or its volume's entry could not be read
+            logger.error("seat_fleet_valkey_pull_ahead_failed", tenant_id=record.tenant_id, host_id=host_id, error=str(exc),
+                         error_type=type(exc).__name__, exc_info=True)
+            answer = {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+        seconds = round(time.monotonic() - started, 1)
+        if answer.get("success"):
+            logger.info("seat_fleet_valkey_pulled_ahead", tenant_id=record.tenant_id, host_id=host_id, seconds=seconds,
+                        version=answer.get("version"), volume=answer.get("volume"))
+        else:
+            logger.warning("seat_fleet_valkey_not_pulled_ahead", tenant_id=record.tenant_id, host_id=host_id, seconds=seconds,
+                           note=answer.get("note"), error=answer.get("error"),
+                           effect="its first wake there downloads its files")
+        return {**{k: answer[k] for k in ("success", "version", "volume", "note", "error") if k in answer}, "seconds": seconds}
 
     @staticmethod
     def _hand_off_valkey(tenant_id: str, backend: Any, *, asleep: bool) -> Dict[str, Any]:

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Apache License, Version 2.0.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-28
 
 Description:
     Developer experience for bundles: init (scaffolds a bundle of one type;
@@ -78,6 +78,7 @@ from ._config import (
     set_cli_config_value,
 )
 from ._output import CliError, emit_json, json_option
+from .deploy import INSTALL_FOR_HELP, say_installed_for
 
 
 @click.group("bundle")
@@ -283,7 +284,7 @@ def _collect_bundle_file_state(root: Path) -> Dict[str, Tuple[float, int]]:
     return state
 
 
-def _submit_hot_deploy(api_url: str, bundle_path: str, lint: bool) -> dict:
+def _submit_hot_deploy(api_url: str, bundle_path: str, lint: bool, tenant_ids: Tuple[str, ...] = ()) -> dict:
     """Submit hot deploy request and return parsed JSON payload."""
     from ._api import api_request
     from ._auth import get_api_headers
@@ -292,6 +293,7 @@ def _submit_hot_deploy(api_url: str, bundle_path: str, lint: bool) -> dict:
     payload = {
         "bundle_path": bundle_path,
         "lint": lint,
+        **({"targeting": {"tenant_ids": list(tenant_ids)}} if tenant_ids else {}),
     }
     r = api_request(
         "POST",
@@ -312,18 +314,20 @@ def _run_hot_deploy_loop(
     interval: float,
     api_url: str,
     before_each: Optional[Callable[[], None]] = None,
+    tenant_ids: Tuple[str, ...] = (),
 ) -> None:
     """Run one-shot or watch-loop hot deploy flow (``before_each`` places the files first)."""
 
     def _run_once() -> None:
         if before_each is not None:
             before_each()
-        data = _submit_hot_deploy(api_url, worker_path, lint)
+        data = _submit_hot_deploy(api_url, worker_path, lint, tenant_ids)
         click.echo("✅ Hot deploy job accepted (202)")
         click.echo(f"   deploy_job_id: {data.get('deploy_job_id')}")
         click.echo(f"   bundle_id: {data.get('bundle_id')}")
         click.echo(f"   bundle_version: {data.get('bundle_version')}")
         click.echo(f"   status: {data.get('status')}")
+        say_installed_for(data)
 
     _run_once()
     if not watch:
@@ -1051,6 +1055,7 @@ def test_cmd(path: str, pytest_args: Tuple[str, ...], image: Optional[str], base
     show_default=True,
     help="Watch polling interval in seconds.",
 )
+@click.option("--tenant-id", "tenant_ids", multiple=True, help=INSTALL_FOR_HELP)
 @api_url_option()
 def hot_deploy_cmd(
     path: str,
@@ -1062,6 +1067,7 @@ def hot_deploy_cmd(
     lint: bool,
     watch: bool,
     interval: float,
+    tenant_ids: Tuple[str, ...],
     api_url: str,
 ) -> None:
     """
@@ -1097,7 +1103,7 @@ def hot_deploy_cmd(
         click.echo(f"ℹ️ Local stack: the platform and every seat read {effective_remote_path} ({dest})")
         try:
             _run_hot_deploy_loop(root=root, worker_path=effective_remote_path, lint=lint, watch=watch,
-                                 interval=interval, api_url=api_url, before_each=_place)
+                                 interval=interval, api_url=api_url, before_each=_place, tenant_ids=tenant_ids)
         except KeyboardInterrupt:
             click.echo("\nStopped watch mode.")
         return
@@ -1162,6 +1168,7 @@ def hot_deploy_cmd(
             watch=watch,
             interval=interval,
             api_url=api_url,
+            tenant_ids=tenant_ids,
         )
     except KeyboardInterrupt:
         click.echo("\nStopped watch mode.")

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-20
+Last Modified: 2026-12-28
 
 Description:
     Control-plane commands for tenant compute domains:
@@ -593,7 +593,8 @@ def release_seat(data: ReleaseSeatData, motet: MotetContext) -> Dict[str, Any]:
     description=(
         "Move a tenant to another seat host: release every seat and put its Valkey to sleep, have each host push the seat's "
         "version and volume to the bucket, and re-home the records to the target (the least loaded "
-        "active host when none is named), which pulls them on the next wake. Every released seat "
+        "active host when none is named), which fetches the Valkey's files before it takes the Valkey and the others' "
+        "on their next wakes. Every released seat "
         "moves or none does: when one push is not in the bucket in time, or the Valkey or another seat stays up, the answer says not_moved "
         "and which seats, and running the move again finishes it. "
         "Runs on a platform worker."

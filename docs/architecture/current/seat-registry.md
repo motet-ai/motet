@@ -370,7 +370,20 @@ undrained streams) or any other seat still running re-homes no record (`note: no
 while its Valkey is on another. A seat that wakes during the move leaves
 the records already re-homed put back; one retired during it (a worker's
 record whose version a later one replaced) is left out. Running the move again re-homes
-what is in the bucket by then. A moved tenant Valkey is handed off
+what is in the bucket by then. Once the pushes are in the bucket, the
+target fetches the Valkey's version, root file system and volume
+(`POST /shelf/pull`, up to 120 seconds; the move's `valkey_pull` says how it
+went), so the first login there waits for a restore and not for a download,
+which can outlast the 30 seconds a gateway holds a login. A fetch that fails
+or runs out of time stops nothing: the wake then pulls the files. The move
+takes that much longer (18 to 22 seconds on dev-ovh), and it needs the tenant
+quiet for all of it: a login that comes before the records are re-homed wakes
+the Valkey where it was, is answered there, and the move ends `not_moved`.
+Workers' and workspaces' files are
+pulled on their own wakes. A tenant Valkey that wakes on another host for
+lack of room on its own still downloads during the wake (G606). A copy
+fetched for a move that did not happen is never opened in place of a newer
+one: every start checks the volume's generation. A moved tenant Valkey is handed off
 before any record names the target: the target's gateway is told it
 sleeps there (`POST /tenant-valkey/handoff`, its password in the body),
 so it holds the tenant's logins and asks for the wake as for one that

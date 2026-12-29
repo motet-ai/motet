@@ -937,3 +937,47 @@ def test_bind_env_puts_the_preview_port_on_the_linux_bridge(
     local_cli._ensure_bind_env(tmp_path, "docker")
     assert os.environ["MOTET_PREVIEW_RELAY_BIND_ADDRESS"] == expected
     assert os.environ["MOTET_BIND_ADDRESS"] == ""
+
+
+def _catalog_tree(tmp_path: Path) -> Path:
+    """A tree with two sample servers whose Dockerfiles it has, one it lacks, and one pulled from a registry."""
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "operator_mcp_servers.yaml").write_text("""
+services:
+  - {service_id: weather, exec_image: "weather:local", x-build: {dockerfile: weather/Dockerfile, context: "."}}
+  - {service_id: playwright, exec_image: "playwright:local", x-build: {dockerfile: playwright/Dockerfile, context: "."}}
+  - {service_id: private, exec_image: "private:local", x-build: {dockerfile: private/Dockerfile, context: "."}}
+  - {service_id: github, exec_image: "ghcr.io/github/github-mcp-server:latest"}
+""", encoding="utf-8")
+    for name in ("weather", "playwright"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+    return tmp_path
+
+
+def test_local_up_builds_the_sample_servers_images_it_lacks(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    built: List[List[str]] = []
+
+    class _Build:
+        def __init__(self, cmd: List[str], stdout: Any, **_kwargs: Any) -> None:
+            built.append(cmd)
+            self._failed = "playwright:local" in cmd
+            if self._failed:
+                stdout.write("no space left on device")
+
+        def wait(self) -> int:
+            return 1 if self._failed else 0
+
+    monkeypatch.setattr("motet_sdk.cli.local.subprocess.run", lambda *_a, **_k: _Proc(returncode=1))
+    monkeypatch.setattr("motet_sdk.cli.local.subprocess.Popen", _Build)
+    missing = local_cli._build_operator_mcp_images(_catalog_tree(tmp_path))
+    assert [cmd[cmd.index("-t") + 1] for cmd in built] == ["weather:local", "playwright:local"]
+    assert "no space left on device" in missing["playwright"]
+    assert "does not include" in missing["private"]
+    assert set(missing) == {"playwright", "private"}
+
+
+def test_local_up_builds_no_sample_image_it_has(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("motet_sdk.cli.local.subprocess.run", lambda *_a, **_k: _Proc(returncode=0))
+    monkeypatch.setattr("motet_sdk.cli.local.subprocess.Popen", lambda *_a, **_k: pytest.fail("built an image it has"))
+    assert local_cli._build_operator_mcp_images(_catalog_tree(tmp_path)) == {}

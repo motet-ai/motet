@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-16
+Last Modified: 2026-12-28
 
 Description:
     Who may deploy through the API, and for which tenant. A platform admin
@@ -54,7 +54,33 @@ def test_a_platform_admin_acts_for_the_tenant_named_or_for_every_owner() -> None
     # Its targeting is its own to choose.
     targeting = BundleTargeting(tenant_ids=["acme", "globex"], project_ids=["sales"])
     assert deploy_api._scoped_targeting(PLATFORM_ADMIN, targeting) is targeting
-    assert deploy_api._scoped_targeting(PLATFORM_ADMIN, None) is None
+
+
+@pytest.mark.parametrize("targeting", [None, BundleTargeting(), BundleTargeting(project_ids=["sales"]), BundleTargeting(tenant_ids=[" "])])
+def test_a_platform_admins_publish_that_names_no_tenant_is_refused(targeting) -> None:
+    """dev-ovh 2026-12-28: a publish meant for one organization went to every one, and the answer did not say so."""
+    with pytest.raises(HTTPException) as refused:
+        deploy_api._scoped_targeting(PLATFORM_ADMIN, targeting)
+    assert refused.value.status_code == 422 and "which organizations" in refused.value.detail
+
+
+def test_a_preview_need_not_say_who_it_is_for_and_a_tenants_stays_its_own() -> None:
+    assert deploy_api._scoped_targeting(PLATFORM_ADMIN, None, publishes=False) is None
+    assert deploy_api._scoped_targeting(ACME_ADMIN, None, publishes=False).tenant_ids == ["acme"]
+
+
+def test_every_tenant_is_said_out_loud() -> None:
+    every = deploy_api._scoped_targeting(PLATFORM_ADMIN, BundleTargeting(tenant_ids=["*"], project_ids=["sales"]))
+    assert (every.tenant_ids, every.project_ids) == ([], ["sales"])
+    assert deploy_api._installed_for(every) == ["*"]
+    assert deploy_api._installed_for(BundleTargeting(tenant_ids=["acme"])) == ["acme"]
+    with pytest.raises(HTTPException) as mixed:
+        deploy_api._scoped_targeting(PLATFORM_ADMIN, BundleTargeting(tenant_ids=["*", "acme"]))
+    assert mixed.value.status_code == 422
+    # It is the platform's to say.
+    with pytest.raises(HTTPException) as widened:
+        deploy_api._scoped_targeting(ACME_ADMIN, BundleTargeting(tenant_ids=["*"]))
+    assert widened.value.status_code == 403
 
 
 def test_a_tenants_admin_acts_for_its_own_tenant_only() -> None:

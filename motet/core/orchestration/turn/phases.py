@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-17
+Last Modified: 2026-12-28
 
 Description:
     The distributed commands that surround an agent turn, each a phase the turn
@@ -170,7 +170,8 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
         motet: Motet context for resource access
         
     Returns:
-        Dict with storage results
+        Dict with storage results; nothing is stored for a turn sent without
+        a conversation_id
     """
 
     motet = get_motet_context()
@@ -187,6 +188,11 @@ def finalize_turn(data: FinalizeTurnData) -> Dict[str, Any]:
 
     authorize_motet_conversation_access(motet, bind_if_unclaimed=True)
     
+    # A turn sent without a conversation_id belongs to none: there is no history to keep it in.
+    if not motet.conversation_id:
+        logger.debug("finalize_turn_no_conversation", task_id=motet.task_id)
+        return results
+
     # Store conversation (canonical transcript only)
     if data.store_conversation and hasattr(motet.memory, "store"):
         try:

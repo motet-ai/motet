@@ -6,6 +6,65 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
+**Upgrading from 0.7.0:** a script that publishes bundles as `motet-admin`
+must now say which organizations they are for (see Changed). An organization's
+own admin, and the bundles you have installed, need no change.
+
+### Changed
+
+- **A platform admin says which organizations a bundle is for.** Publishing
+  as `motet-admin` without naming an organization installed the bundle for
+  every one; it is now refused (422). Add `--tenant-id acme` to
+  `motet deploy dir-deploy`, `git-deploy` or `motet bundle hot-deploy`, or
+  `--tenant-id '*'` for every organization (`targeting.tenant_ids` in the
+  API). The answer names them as `installed_for`. An organization's own
+  admin and service accounts change nothing. In Manage, **Deploy (git)**,
+  **Upload** and **Undeploy** act for the organization in the header scope,
+  and the button says which; they acted for every organization before.
+- **Manage lists every organization's bundles.** With **All organizations**
+  selected, **Bundles** showed only the operator's; it now shows each
+  organization's, with an Organization column, and **Undeploy** removes the
+  bundle from that row's organization instead of from every one. The API is
+  `GET /api/v1/deploy?tenant_id=__all__`, for a platform admin.
+- **`motet local up` builds the sample MCP servers.** It used to report them
+  as not published on a new clone, because their images come only from
+  source. The first run takes a few minutes longer.
+
+### Fixed
+
+- **Publishing into a sleeping organization's registry works.** A platform
+  admin's publish, validate, skills import or withdraw that named an
+  organization in `--publisher` failed with "Valkey is asleep" (500) when
+  that organization had been quiet for a few minutes; it now wakes it. The
+  same went for an organization's own `validate`. Installing a package
+  whose publisher sleeps works too, and leaves the publisher asleep.
+- **The first request after moving an organization to another host no longer
+  waits for a download.** The new host fetches the organization's data store
+  before the move finishes; the first request used to wait for that and
+  could fail with "did not wake within 30 s". `motet seats move` takes that
+  much longer.
+- **Withdrawing a version removes every unused copy's file.** An
+  organization that was asleep kept the file of its unused copy, though
+  `motet deploy withdraw` listed it under "copies removed". It is now woken
+  for the removal. One that does not wake keeps its copy and is named as
+  such (`copies_kept` in the API); the version cannot be installed either way.
+- **A platform admin's look at a sleeping organization's bundles says it is
+  asleep.** The bundle, package, namespace, status and history reads
+  answered 500; they answer 409 with the command that wakes it
+  (`motet seats ensure <organization>`). Looking still never wakes it.
+- **A chat with no model key says so.** It answered "The agent could not
+  complete this turn"; the message now names the provider's key that is
+  missing and where an admin adds it, with the code `model_key_needed`.
+- `.env.example` lists the settings the local stack reads. It named
+  `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GOOGLE_API_KEY`, which nothing
+  reads; the names are `MOTET_ANTHROPIC_API_KEY`, `MOTET_OPENAI_API_KEY`,
+  `MOTET_GEMINI_API_KEY` and so on. The README names the key the default
+  model needs.
+- A chat request without a `conversation_id` no longer logs an error for a
+  turn that was never meant to be stored.
+
 ## [0.7.0] - 2026-12-28
 
 **Upgrading from 0.6.0: check your `.env` first.** One copied from

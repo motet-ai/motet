@@ -1,6 +1,6 @@
 {
   "name": "motet-sample-app",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "A small app with its own sign-in that puts a Motet agent in a page: @motet/client and @motet/react, no UI library.",
   "private": true,
   "license": "Apache-2.0",
@@ -12,8 +12,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "@motet/client": "0.7.0",
-    "@motet/react": "0.7.0",
+    "@motet/client": "0.7.1",
+    "@motet/react": "0.7.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-09
+Last Modified: 2026-12-28
 
 Description:
     The types the bundle deploy pipeline shares: the size and naming limits,
@@ -122,7 +122,20 @@ class BundleTargeting(BaseModel):
     )
 
 
-class DeployBundleData(BaseCommandData):
+class PublisherWorkData(BaseCommandData):
+    """Input of a command that works in the registry its ``publisher`` names, so that organization's Valkey wakes for it.
+
+    ``tenant_valkey_sleep.command_tenants`` reads ``works_in_publisher``. A
+    command that only takes a version from a publisher (install, rollback)
+    or filters by one (undeploy) is not one of these.
+    """
+
+    @property
+    def works_in_publisher(self) -> bool:
+        return True
+
+
+class DeployBundleData(PublisherWorkData):
     """
     Input data for core.deploy_bundle.
 
@@ -172,7 +185,7 @@ class DeployBundleData(BaseCommandData):
     )
 
 
-class HotDeployBundleData(BaseCommandData):
+class HotDeployBundleData(PublisherWorkData):
     """
     Input data for core.hot_deploy_bundle (dev-only local path hot reload).
 
@@ -206,7 +219,7 @@ class HotDeployBundleData(BaseCommandData):
     )
 
 
-class ValidateBundleData(BaseCommandData):
+class ValidateBundleData(PublisherWorkData):
     """Input data for core.validate_bundle (called by deploy_bundle and validate-only endpoint)."""
 
     repo_url: str = Field(..., description="Git repository URL")
@@ -238,7 +251,7 @@ class McpInstallReview(BaseModel):
                                  json_schema_extra={"example": ["delete_event"]})
 
 
-class PublishBundleData(BaseCommandData):
+class PublishBundleData(PublisherWorkData):
     """Input data for core.publish_bundle (called internally by deploy_bundle)."""
 
     bundle_id: str = Field(..., description="Bundle slug (from manifest 'name')")
@@ -266,6 +279,16 @@ class PublishBundleData(BaseCommandData):
         default=None,
         description="An MCP server package's review the named tenants install it with (pinned to this version); "
                     "none keeps what each install had")
+    already_published: bool = Field(
+        default=False,
+        description="The publisher's registry already holds this version and it is only being installed (an install "
+                    "or a rollback), so a sleeping publisher is not woken",
+        json_schema_extra={"example": False},
+    )
+
+    @property
+    def works_in_publisher(self) -> bool:
+        return not self.already_published
 
 
 class UndeployBundleData(BaseCommandData):
@@ -367,7 +390,7 @@ class BundleSeatsData(BaseCommandData):
                                  "the plan's most; none is one", json_schema_extra={"example": 2})
 
 
-class WithdrawBundleData(BaseCommandData):
+class WithdrawBundleData(PublisherWorkData):
     """Input data for core.withdraw_bundle: withdraw a package version from its publisher's registry."""
 
     bundle_id: str = Field(..., description="Bundle slug")
@@ -410,7 +433,7 @@ class DeclaredSchedulesData(BaseCommandData):
         json_schema_extra={"example": {"weekly-report": {"cron": "0 8 * * MON", "timezone": "Europe/Paris"}}})
 
 
-class ImportSkillsData(BaseCommandData):
+class ImportSkillsData(PublisherWorkData):
     """Input data for core.import_skills_bundle: Agent Skills folders from git or an archive, as a skills bundle."""
 
     git_url: str = Field(default="", description="The git repository the skills are in (https; or a zip_b64 instead)",
@@ -444,7 +467,7 @@ class ImportSkillsData(BaseCommandData):
                                     "those the targeting names; '*' opens it to every tenant")
 
 
-class DeployBundleUploadData(BaseCommandData):
+class DeployBundleUploadData(PublisherWorkData):
     """Input data for core.deploy_bundle_upload (deploy from uploaded zip)."""
 
     zip_b64: str = Field(..., description="Base64-encoded zip of the bundle directory (manifest.yaml at root)")
@@ -461,7 +484,7 @@ class DeployBundleUploadData(BaseCommandData):
     )
 
 
-class ValidateBundleUploadData(BaseCommandData):
+class ValidateBundleUploadData(PublisherWorkData):
     """Input data for core.validate_bundle_upload (lint-only for uploaded zip; streams SSE)."""
 
     zip_b64: str = Field(..., description="Base64-encoded zip of the bundle directory (manifest.yaml at root)")

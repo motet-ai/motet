@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 
 Description:
     Each owner has a bundle registry in its own keyspace: a product tenant,
@@ -83,7 +83,8 @@ Notes:
       generation, the shared generation and ``shared_seen``, and the
       workers' reports are Valkey only.
     - Another tenant's or the platform's work reads a publisher's package
-      versions (``get_package``, ``list_versions``, ``list_packages``) from
+      versions (``get_package``, ``list_versions``, ``list_packages``) and
+      its withdrawals (``withdrawn``, ``is_withdrawn``) from
       the record while that publisher's Valkey sleeps, so a publish's
       namespace check, a listing or the gallery never wakes it.
     - ``installs_for`` leaves out an owner whose Valkey sleeps, unless the
@@ -388,6 +389,11 @@ def _asleep_owner(owner: Optional[str], exc: BaseException) -> bool:
 
 def _record_packages(owner: Optional[str]) -> Dict[Tuple[str, str], Tuple[Dict[str, Any], float]]:
     return get_bundle_record().packages(normalize_owner(owner))
+
+
+def _record_withdrawn(owner: Optional[str], name: str) -> Dict[str, Dict[str, Any]]:
+    _revision, state = get_bundle_record().snapshot(normalize_owner(owner))
+    return {version: dict(entry) for version, entry in (state.withdrawn.get(_name(name)) or {}).items()}
 
 
 def get_package(redis_client: Any, owner: Optional[str], name: str, bundle_version: str) -> Optional[PackageRecord]:
@@ -1102,8 +1108,14 @@ def installed_publishers(redis_client: Any, name: str) -> Dict[str, str]:
 
 
 def withdrawn(redis_client: Any, publisher: Optional[str], name: str) -> Dict[str, Dict[str, Any]]:
-    """Version to withdrawal record (``reason``, ``at``, ``by``) for the versions withdrawn from ``publisher``'s registry."""
-    raw = redis_client.hgetall(withdrawn_key(publisher, name)) or {}
+    """Version to withdrawal record (``reason``, ``at``, ``by``) for the versions withdrawn from ``publisher``'s registry
+    (from the record while it sleeps)."""
+    try:
+        raw = redis_client.hgetall(withdrawn_key(publisher, name)) or {}
+    except Exception as exc:
+        if not _asleep_owner(publisher, exc):
+            raise
+        return _record_withdrawn(publisher, name)
     out: Dict[str, Dict[str, Any]] = {}
     for version, record in raw.items():
         loaded = _load(record)
@@ -1113,7 +1125,13 @@ def withdrawn(redis_client: Any, publisher: Optional[str], name: str) -> Dict[st
 
 
 def is_withdrawn(redis_client: Any, publisher: Optional[str], name: str, bundle_version: str) -> bool:
-    return bool(redis_client.hexists(withdrawn_key(publisher, name), bundle_version))
+    """Whether ``publisher`` withdrew the version (from the record while its Valkey sleeps)."""
+    try:
+        return bool(redis_client.hexists(withdrawn_key(publisher, name), bundle_version))
+    except Exception as exc:
+        if not _asleep_owner(publisher, exc):
+            raise
+        return bundle_version in _record_withdrawn(publisher, name)
 
 
 def withdraw_package(

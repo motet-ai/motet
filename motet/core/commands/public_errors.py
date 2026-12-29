@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 
 Description:
     The error contract callers see. A failure that reaches a client (chat SSE
@@ -69,6 +69,8 @@ Notes:
       answers ``command_failed`` with ``error_type`` ``BundleLoadFailedError``
       and the load's reason (the bundle's own import error, never a worker
       id), not ``command_not_found``.
+    - ``model_key_needed`` carries the refusal of a model call no key may be
+      used for: whose key is missing and where an admin adds one.
     - ``command_failed`` keeps the command's own exception type and message:
       that text is the command author's, and the caller needs it to fix the
       call. ``turn_failed`` and ``internal_error`` never carry internal text.
@@ -140,6 +142,7 @@ class PublicErrorCode(str, Enum):
     ORGANIZATION_NOT_MEMBER = "organization_not_member"
     ORGANIZATION_REQUIRED = "organization_required"
     BUDGET_EXCEEDED = "budget_exceeded"
+    MODEL_KEY_NEEDED = "model_key_needed"
     TURN_RUNNING = "turn_running"
     QUEUE_FULL = "queue_full"
     NOT_QUEUED = "not_queued"
@@ -382,6 +385,11 @@ _SPECS: Dict[PublicErrorCode, Dict[str, Any]] = {
         "retryable": False,
         "http_status": 429,
     },
+    PublicErrorCode.MODEL_KEY_NEEDED: {
+        "message": "No key is set for this model's provider. An admin can add one in Manage.",
+        "retryable": False,
+        "http_status": 409,
+    },
     PublicErrorCode.TURN_RUNNING: {
         "message": "A turn is running in this conversation. Send this once it has ended.",
         "retryable": True,
@@ -527,6 +535,12 @@ def public_error_for(
     if refusal:
         # A spending limit refused a model call: the limit's own message (which one, when it resets).
         return _make(PublicErrorCode.BUDGET_EXCEEDED, message=refusal.group(0))
+    from motet.core.models.provider_keys import MODEL_KEY_REFUSAL_RE
+
+    no_key = MODEL_KEY_REFUSAL_RE.search(text)
+    if no_key:
+        # No key a model call may use: the refusal's own message (whose key is missing, where an admin adds one).
+        return _make(PublicErrorCode.MODEL_KEY_NEEDED, message=no_key.group(0))
     if is_conversation_access_denied(exc if exc is not None else text):
         return _make(PublicErrorCode.ACCESS_DENIED, message=ACCESS_DENIED_MESSAGE)
     if CONVERSATION_NOT_FOUND_MESSAGE in text:

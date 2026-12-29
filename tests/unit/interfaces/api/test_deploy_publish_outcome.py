@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-09
+Last Modified: 2026-12-28
 
 Description:
     What POST /api/v1/deploy/upload and POST /api/v1/deploy answer for the
@@ -109,7 +109,7 @@ def test_the_upload_endpoint_answers_a_refused_publish_with_422(monkeypatch) -> 
     monkeypatch.setattr(deploy_api, "_invoke_async", _invoke)
     upload = UploadFile(file=io.BytesIO(b"PK"), filename="bundle.zip")
     with pytest.raises(HTTPException) as refused:
-        asyncio.run(deploy_api.deploy_upload_endpoint(bundle=upload, targeting=None, publisher=None,
+        asyncio.run(deploy_api.deploy_upload_endpoint(bundle=upload, targeting='{"tenant_ids": ["*"]}', publisher=None,
                                                       available_to=None, principal=PLATFORM_ADMIN))
     assert refused.value.status_code == 422 and "does not host bundles" in refused.value.detail
 
@@ -129,6 +129,7 @@ def test_the_upload_endpoint_answers_a_publish_with_its_bundle(monkeypatch) -> N
     assert answer.status_code == 202 and body["bundle_id"] == "sales" and body["status"] == "complete"
     # A publish installs without the dependency check, so its answer names what each organization lacks.
     assert body["missing_dependencies"] == {"acme": ["sales-tools"]}
+    assert body["installed_for"] == ["acme"]
 
 
 NOT_AVAILABLE = "Bundle 'skills-demo' version '0.1.0' from 'platform' is not available to acme"

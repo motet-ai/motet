@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-10
+Last Modified: 2026-12-28
 
 Description:
     ``resolve_provider_key`` looks principal, then tenant, then platform:
@@ -117,7 +117,7 @@ def test_the_platform_key_is_refused_when_the_policy_says_own_keys_only(monkeypa
     with pytest.raises(ProviderKeyRefused) as refused:
         resolve_provider_key(tenant_id="acme", provider="openai", vault_client=vault, cfg=_cfg(openai_api_key="sk-cfg"))
     assert refused.value.reason == "platform_not_allowed"
-    assert "Providers tab" in str(refused.value)
+    assert "Credentials › Model keys" in str(refused.value)
     assert (None, "openai_api_key") not in vault.reads
 
 
@@ -359,3 +359,17 @@ def test_motet_vault_refuses_provider_keys_on_every_method() -> None:
         assert "model commands" in (vault_platform_refusal(method, "provider:openai") or "")
     assert vault_platform_refusal("get_api_key", "xai") is not None  # the platform's own xAI key
     assert vault_platform_refusal("get_credential", "weather_api_key") is None
+
+
+@pytest.mark.parametrize("message", [
+    "No Anthropic key is configured for this organization or the platform. An admin can add one in Manage, under Credentials › Model keys.",
+    "This organization uses its own xAI key and has none set. An admin can add one in Manage, under Credentials › Model keys.",
+    "This organization's allowance for the platform's model keys is used up for this period. An admin can add the "
+    "organization's own OpenAI key in Manage, under Credentials › Model keys.",
+])
+def test_the_person_chatting_is_told_which_key_is_missing(message: str) -> None:
+    from motet.core.commands.public_errors import PublicErrorCode, public_error_for
+
+    # A turn's failure crosses workers as text, with the command's own words around the refusal.
+    err = public_error_for(f"core.model_stream failed: ProviderKeyRefused: {message} (task t-1)", default=PublicErrorCode.TURN_FAILED)
+    assert err.code is PublicErrorCode.MODEL_KEY_NEEDED and err.message == message and not err.retryable

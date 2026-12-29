@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-28
 
 Description:
     The chat API: ``POST /api/v1/chat`` (JSON, or Server-Sent Events with
@@ -281,7 +281,7 @@ class ChatRequest(BaseModel):
         ),
         json_schema_extra={"example": {"model_name": "claude-haiku-5-5", "max_cost_usd": 0.25}},
     )
-    conversation_id: Optional[str] = Field(None, description="Conversation ID for session history", json_schema_extra={"example": "conv-123"})
+    conversation_id: Optional[str] = Field(None, description="The conversation the turn joins and is stored in. Without one the turn starts from no history, and it is kept in no conversation or memory", json_schema_extra={"example": "conv-123"})
     context: Optional[Dict[str, Any]] = Field(
         None,
         description=(

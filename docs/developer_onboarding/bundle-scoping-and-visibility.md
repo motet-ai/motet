@@ -26,6 +26,9 @@ Deploy from the current directory (zip and upload) or from git:
 # Zip and upload (works from any machine)
 motet deploy dir-deploy .
 
+# As a platform admin, say who it is for: one organization (repeatable), or '*' for every one
+motet deploy dir-deploy . --tenant-id acme
+
 # Or from git (server clones the repo)
 motet deploy git-deploy --repo-url https://github.com/org/repo --branch main --path bundles/my-bundle
 ```
@@ -41,11 +44,11 @@ curl -X POST $MOTET_API_URL/api/v1/deploy \
 
 A tenant's admin deploys from a public `https` repository. For a private one, store a token in your organization's vault (shared with the organization, or your own) and name it with `repo_creds_path` in the API call; it is sent only to the repository's host.
 
-The API returns `202 Accepted` with a `deploy_job_id` and `status_url`. Poll the status URL to see per-worker ack and any errors.
+The API returns `202 Accepted` with a `deploy_job_id`, a `status_url` and `installed_for`, the organizations the bundle is for (`["*"]` for every one). Poll the status URL to see per-worker ack and any errors.
 
 A tenant's admin or service account may publish any type: a `tools` bundle's code runs in its own bundle process on the tenant's bundle seat (Docker seats on the local stack), and a `skills` or `app` bundle loads in the organization's own workers. `motet deploy namespaces` lists your organization's namespaces and their bundles.
 
-In Manage (Tools › Bundles, `/manage/<organization>/tools/bundles`), **Deploy (git)** and **Upload** publish the same way, and the **Packages** tab installs a published version for a tenant, changes or rolls back the version it runs, or uninstalls it.
+In Manage (Tools › Bundles, `/manage/<organization>/tools/bundles`), **Deploy (git)** and **Upload** publish the same way, for the organization in the header scope (their button names it, or says every organization), and the **Packages** tab installs a published version for a tenant, changes or rolls back the version it runs, or uninstalls it.
 
 ## Install it for an organization
 
@@ -55,13 +58,14 @@ A bundle is installed per tenant. Each tenant has its own bundle registry, which
 |---|---|
 | `tenant_ids: ["acme"]` | The bundle for `acme`, at the version deployed |
 | `tenant_ids: ["acme", "globex"]` | The bundle for both. A later deploy that names only `globex` changes `globex`'s version and leaves `acme`'s |
-| No `tenant_ids` | A shared bundle: every tenant gets it and follows the newest version deployed this way |
+| `tenant_ids: ["*"]` (a platform admin) | A shared bundle: every tenant gets it and follows the newest version deployed this way |
+| No `tenant_ids` | An organization's admin or service account: the bundle for their own tenant. A platform admin: refused (422), so a bundle never reaches every organization by omission |
 
 - A tenant that has not installed a bundle sees none of its commands, tools, agents or workflows.
 - Two tenants can run different versions of one bundle.
 - A tenant that uninstalls a shared bundle is not given it again by a later deploy; installing it for that tenant by name brings it back.
 
-Who may deploy: an admin, or a service account. A platform admin (`motet-admin` in the `operator` organization) acts for the tenant named, or for every owner when none is; an admin of a product tenant acts for its own tenant only, and its publishes are targeted at it.
+Who may deploy: an admin, or a service account. A platform admin (`motet-admin` in the `operator` organization) publishes for the tenants it names, or for every one with `*`, and otherwise acts for the tenant named, or for every owner when none is; an admin of a product tenant acts for its own tenant only, and its publishes are targeted at it.
 
 ```bash
 # What acme has installed (its own installs and the shared ones)
@@ -85,6 +89,8 @@ What a caller sees depends on who is asking: their organization, project, identi
 
 - **Visible** means the caller can see the item in discovery/list APIs
 - **Executable** means there is a suitable worker/path that can run it in the same context
+
+A platform admin lists every organization's bundles with `GET /api/v1/deploy?tenant_id=__all__` (`motet deploy list --tenant-id __all__`): one entry per organization and bundle, with `tenant_id` naming whose it is (`platform` for the platform's own and the ones shared with every organization). An organization that is asleep is listed too, and is not woken. In Manage, **Bundles** with **All organizations** selected shows the same list with an Organization column, and **Undeploy** removes the bundle from that row's organization only; on a row marked **Every organization** it removes it from all of them.
 
 After deploy, list APIs accept optional `tenant_id` / `project_id` (the Manage header selectors). Omitted means All organizations / All projects for a global-scope caller.
 

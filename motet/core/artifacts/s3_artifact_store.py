@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-28
 
 Description:
     Implements the ArtifactStoreProtocol using S3-compatible object storage
@@ -50,6 +50,9 @@ Notes:
       compose: ``allkeys-lru``) may evict it alone. Recovery probes the
       envelope sidecar (``{id}.metadata.json``) then the raw-video sidecar
       (``{id}.bin.metadata.json``), and restores only a live artifact.
+    - While a tenant's Valkey sleeps, a payload read (``get``, ``get_range``)
+      on another's behalf takes the metadata from the sidecar and wakes no
+      one; metadata, listings, updates and deletes raise the ``ASLEEP`` answer.
     - When Valkey lost a tenant's data, ``rebuild_tenant_indexes`` lists the
       tenant's prefix, reads every sidecar (16 at a time) and writes back the
       metadata and listing indexes of each live artifact Valkey has none of;
@@ -768,7 +771,7 @@ class S3ArtifactStore(ArtifactStoreProtocol):
     ) -> Optional[Dict[str, Any]]:
         """Return the metadata mapping when the artifact uses raw payload format, else None."""
 
-        meta = self._load_or_recover_metadata(artifact_id, tenant_id, principal_id, project_id)
+        meta = self._metadata_for_payload(artifact_id, tenant_id, principal_id, project_id)
         if not meta or not self._metadata_matches_context(meta, tenant_id, principal_id, project_id):
             return None
         if str(meta["payload_format"]) != "raw":
@@ -912,6 +915,29 @@ class S3ArtifactStore(ArtifactStoreProtocol):
         self._store_metadata_mapping({str(k): str(v) for k, v in sidecar_meta.items()}, ttl_seconds=ttl_seconds)
         return sidecar_meta
 
+    def _metadata_for_payload(
+        self,
+        artifact_id: str,
+        tenant_id: Optional[str],
+        principal_id: Optional[str],
+        project_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        """The metadata a payload read needs: from the sidecar, writing nothing back, while the tenant's Valkey sleeps.
+
+        Reading one artifact by its id on another tenant's behalf (an install
+        fetching a publisher's package) does not wake its owner. A sidecar is
+        written before Valkey and deleted with the payload, so it is current.
+        """
+        from motet.core.distributed.tenant_valkey_sleep import is_asleep_error
+
+        try:
+            return self._load_or_recover_metadata(artifact_id, tenant_id, principal_id, project_id)
+        except Exception as exc:
+            if not is_asleep_error(exc):
+                raise
+        meta = self._load_metadata_sidecar(artifact_id, tenant_id)
+        return meta if meta and self._remaining_ttl_seconds(meta) is not None else None
+
     def _load_metadata_sidecar(self, artifact_id: str, tenant_id: Optional[str]) -> Optional[Dict[str, Any]]:
         if not tenant_id:
             return None
@@ -1025,7 +1051,7 @@ class S3ArtifactStore(ArtifactStoreProtocol):
         if not tenant_id:
             raise ValueError("tenant_id is required for encrypted artifact retrieval")
 
-        meta = self._load_or_recover_metadata(artifact_id, tenant_id, principal_id, project_id)
+        meta = self._metadata_for_payload(artifact_id, tenant_id, principal_id, project_id)
         if not meta or not self._metadata_matches_context(meta, tenant_id, principal_id, project_id):
             return None
         object_key = str(meta["object_key"])

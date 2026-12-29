@@ -5,13 +5,15 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-12
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Bundles page. Tabs:
  *     - Deployed bundles: the scope tenant's installs with their catalogs
  *       and the workers that loaded them (GET /api/v1/deploy), undeploy
- *       with confirm (DELETE /api/v1/deploy/{bundle}).
+ *       with confirm (DELETE /api/v1/deploy/{bundle}). With every
+ *       organization in scope a platform admin sees each one's installs,
+ *       with an Organization column, and Undeploy acts on the row's.
  *     - Packages: the install screen (``bundles/PackagesTab``): the package
  *       versions the tenant may install, what it runs, and Install /
  *       Change version / Roll back / Uninstall with the deploy result and
@@ -74,7 +76,9 @@ import { forReader } from "../components/controlRules";
 import { PackagesTab } from "./bundles/PackagesTab";
 import { NamespacesTab } from "./bundles/NamespacesTab";
 import { DeployResultModal, type ActionOutcome } from "./bundles/DeployResultModal";
-import { request } from "../api/deploy";
+import { installedIn, publishFor, publishTargeting, undeployOf, type ListedInstall } from "../api/bundleRules";
+import { request, uninstallBundle } from "../api/deploy";
+import { ALL_TENANTS } from "../api/tenants";
 import { bundleStateTag, bundleTypeTag, deployStatusTag, formatUnix, shortVersion } from "./bundles/format";
 
 /** Load JSZip at runtime from ESM CDN so we don't depend on node_modules resolution (works in Docker/workspaces). */
@@ -126,8 +130,7 @@ interface BundleTargeting {
   tenant_ids?: string[];
 }
 
-interface DeployedBundle {
-  bundle_id: string;
+interface DeployedBundle extends ListedInstall {
   bundle_version?: string;
   bundle_ref?: string;
   status?: string;
@@ -171,9 +174,11 @@ async function fetchImageStacks(): Promise<ImageStacksResponse> {
   return { stacks: data.stacks ?? [] };
 }
 
-async function fetchBundles(scope: Scope): Promise<ListResponse> {
+/** The scope's installs; ``everyOrganization`` lists each organization's, a row naming whose it is. */
+async function fetchBundles(scope: Scope, everyOrganization: boolean): Promise<ListResponse> {
   const headers = getAuthHeaders();
-  const response = await fetch(scopedUrl("/api/v1/deploy", scope), { headers });
+  const url = scopedUrl("/api/v1/deploy", everyOrganization ? { ...scope, tenantId: ALL_TENANTS } : scope);
+  const response = await fetch(url, { headers });
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${response.statusText}`);
   const data = await response.json();
   return { bundles: data.bundles ?? [], total: data.total ?? 0 };
@@ -193,19 +198,6 @@ async function deployBundle(body: {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-}
-
-async function undeployBundle(bundleId: string): Promise<{ status: string }> {
-  const headers = getAuthHeaders();
-  const response = await fetch(`/api/v1/deploy/${encodeURIComponent(bundleId)}`, {
-    method: "DELETE",
-    headers,
-  });
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}));
-    throw new Error((err as { detail?: string }).detail ?? response.statusText);
-  }
-  return response.json();
 }
 
 export function BundlesPage({ scope, authority }: BundlesPageProps) {
@@ -230,14 +222,18 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
   const zipInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
-  const { data, isLoading, error, dataUpdatedAt } = useQuery({
-    queryKey: ["bundles", scope.tenantId, scope.projectId],
-    queryFn: () => fetchBundles(scope),
+  // A platform admin with every organization in scope sees each one's bundles, a row for each.
+  const everyOrganization = authority.platformAdmin && !scope.tenantId;
+  const { data, isLoading, isPlaceholderData, error, dataUpdatedAt } = useQuery({
+    queryKey: ["bundles", scope.tenantId, scope.projectId, everyOrganization],
+    queryFn: () => fetchBundles(scope, everyOrganization),
     refetchInterval: 5000,
   });
 
-  const bundles = data?.bundles ?? [];
-  const total = data?.total ?? 0;
+  // While a new scope loads, ``data`` is still the last one's: its rows are not shown, since Undeploy beside
+  // them would act for the new scope.
+  const bundles = isPlaceholderData ? [] : data?.bundles ?? [];
+  const total = isPlaceholderData ? 0 : data?.total ?? 0;
 
   // Image stacks are platform-scope (not tenant-scope) so we do NOT key the
   // query on scope. Refresh slowly — operators don't change env vars at runtime.
@@ -248,6 +244,10 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
     enabled: authority.platformAdmin,
   });
   const imageStacks = stacksData?.stacks ?? [];
+
+  // Deploy (git) and Upload publish for the organization in scope.
+  const targeting = publishTargeting(scope.tenantId, authority.platformAdmin);
+  const deployLabel = `Deploy${publishFor(scope.tenantId, authority.platformAdmin)}`;
 
   const handleDeploy = async () => {
     const values = await deployForm.validateFields().catch(() => null);
@@ -260,6 +260,7 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
         path: values.path,
         repo_creds_path: values.repo_creds_path || undefined,
         interactive: !!values.interactive,
+        targeting,
       });
       message.success(`Deploy started. Bundle: ${result.bundle_id || "(resolving…)"}. Poll status: ${result.status_url}`);
       deployForm.resetFields();
@@ -329,10 +330,12 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
     }
   };
 
-  const handleUndeploy = async (bundleId: string) => {
+  const handleUndeploy = async (row: DeployedBundle) => {
+    const from = undeployOf(row, scope.tenantId, authority.platformAdmin);
+    if (!from) return;
     try {
-      await undeployBundle(bundleId);
-      message.success(`Undeployed ${bundleId}`);
+      await uninstallBundle(row.bundle_id, from.tenantId, from.publisher);
+      message.success(`Undeployed ${row.bundle_id}`);
       await queryClient.invalidateQueries({ queryKey: ["bundles"] });
     } catch (e) {
       message.error(e instanceof Error ? e.message : "Undeploy failed");
@@ -378,6 +381,7 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
     try {
       const formData = new FormData();
       formData.append("bundle", blob, "bundle.zip");
+      if (targeting) formData.append("targeting", JSON.stringify(targeting));
       const data = await request<{ bundle_id?: string; status_url?: string }>("/api/v1/deploy/upload", {
         method: "POST",
         body: formData,
@@ -726,6 +730,9 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
       key: "bundle_id",
       render: (id: string) => <Text code strong>{id}</Text>,
     },
+    ...(everyOrganization
+      ? [{ title: "Organization", key: "tenant_id", render: (_: unknown, r: DeployedBundle) => installedIn(r) }]
+      : []),
     {
       title: "Version",
       key: "bundle_version",
@@ -830,7 +837,8 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
         );
       },
     },
-    {
+    // Beside the Organization column this would only say "1 organization(s)".
+    ...(everyOrganization ? [] : [{
       title: "Installed for",
       key: "targeting",
       ellipsis: true,
@@ -839,7 +847,7 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
           {targetingSummary(r.targeting)}
         </Text>
       ),
-    },
+    }]),
     {
       title: "State",
       key: "state",
@@ -859,17 +867,15 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
         <Space size="small">
           <Popconfirm
             title="Undeploy bundle"
-            description={
-              authority.platformAdmin
-                ? `Remove bundle "${r.bundle_id}" from all workers?`
-                : `Remove bundle "${r.bundle_id}" from your organization? Other organizations keep theirs.`
-            }
-            onConfirm={() => handleUndeploy(r.bundle_id)}
+            description={undeployOf(r, scope.tenantId, authority.platformAdmin)?.question}
+            disabled={!undeployOf(r, scope.tenantId, authority.platformAdmin)}
+            onConfirm={() => handleUndeploy(r)}
             okText="Undeploy"
             okButtonProps={{ danger: true }}
             cancelText="Cancel"
           >
-            <Button type="link" danger size="small" icon={<DeleteOutlined />}>
+            <Button type="link" danger size="small" icon={<DeleteOutlined />}
+              disabled={!undeployOf(r, scope.tenantId, authority.platformAdmin)}>
               Undeploy
             </Button>
           </Popconfirm>
@@ -933,10 +939,10 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
                 )}
                 <Card>
                   <Table
-                    rowKey="bundle_id"
+                    rowKey={(r) => `${r.tenant_id ?? ""}/${r.bundle_id}`}
                     columns={forReader(columns, authority)}
                     dataSource={bundles}
-                    loading={isLoading}
+                    loading={isLoading || isPlaceholderData}
                     pagination={false}
                     scroll={{ x: "max-content" }}
                     locale={{ emptyText: "No bundles deployed" }}
@@ -981,7 +987,7 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
                   <Form.Item>
                     <Space>
                       <Button type="primary" htmlType="submit" loading={deployLoading} icon={<CloudUploadOutlined />}>
-                        Deploy
+                        {deployLabel}
                       </Button>
                       <Button
                         type="default"
@@ -1063,7 +1069,7 @@ export function BundlesPage({ scope, authority }: BundlesPageProps) {
                           disabled={!uploadFile && uploadFolderFiles.length === 0}
                           icon={<UploadOutlined />}
                         >
-                          Deploy
+                          {deployLabel}
                         </Button>
                         <Button
                           type="default"

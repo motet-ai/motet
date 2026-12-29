@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-28
 
 Description:
     The system of record for every owner's bundle registry, in schema
@@ -41,7 +41,9 @@ Notes:
     - ``packages(owner)`` reads one owner's package versions without its
       Valkey: the registry answers from it while that owner's Valkey sleeps.
       ``all_packages()`` reads every owner's in one query (the bundle disks
-      in use, ``disk_retention``).
+      in use, ``disk_retention``). ``all_installs()`` reads every owner's
+      installs, each with its version's package, in one query: the listing
+      over every organization, asleep ones included, which wakes none.
     - ``after_commit`` callbacks (deleting replaced package bytes) run only
       once the transaction committed.
     - Every registry row and the bundle family's revision reference
@@ -134,6 +136,16 @@ class BundleRecord:
     def all_packages(self) -> List[Row]:
         """Every owner's package versions' records, in one read."""
         return [record for owner, _rev in self.revisions() for record, _at in self.packages(owner).values()]
+
+    def all_installs(self) -> List[Tuple[str, Row, Optional[Row]]]:
+        """Every owner's installs, ``(owner, install, package)`` by owner and name; the package its version is, or None."""
+        found: List[Tuple[str, Row, Optional[Row]]] = []
+        for owner, _rev in self.revisions():
+            state = self.snapshot(owner)[1]
+            for name, install in state.installs.items():
+                package = state.packages.get((name, str(install.get("bundle_version") or "")))
+                found.append((owner, install, package[0] if package else None))
+        return sorted(found, key=lambda row: (row[0], str(row[1].get("name") or "")))
 
     def all_images(self) -> List[Row]:
         """Every publisher's image index entries, in one read."""
@@ -367,6 +379,16 @@ class PostgresBundleRecord(CatalogTable, BundleRecord):
 
     def all_packages(self) -> List[Row]:
         return self._all("bundle_all_packages", "SELECT record FROM catalog.bundle_packages")
+
+    def all_installs(self) -> List[Tuple[str, Row, Optional[Row]]]:
+        def _txn(cur: Any) -> List[Tuple[str, Row, Optional[Row]]]:
+            cur.execute("SELECT i.owner, i.record, p.record FROM catalog.bundle_installs i "
+                        "LEFT JOIN catalog.bundle_packages p ON p.owner = i.owner AND p.name = i.name "
+                        "AND p.bundle_version = i.record->>'bundle_version' ORDER BY i.owner, i.name")
+            return [(str(owner), _loaded(install), _loaded(package) if package is not None else None)
+                    for owner, install, package in cur.fetchall()]
+
+        return self.pool.run("bundle_all_installs", _txn)
 
     def all_images(self) -> List[Row]:
         return self._all("bundle_all_images", "SELECT entry FROM catalog.bundle_images")

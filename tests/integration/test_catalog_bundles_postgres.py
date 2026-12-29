@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-07
+Last Modified: 2026-12-28
 
 Description:
     The bundle registry with its real stores: ``PostgresBundleRecord``
@@ -133,6 +133,10 @@ def test_publish_install_uninstall_through_the_record(record, valkey, owners) ->
     # The read a sleeping publisher's packages are answered from: the snapshot's packages, alone.
     assert record.packages(publisher) == record.snapshot(publisher)[1].packages
     assert list(record.packages(publisher)) == [("sales", "v1")]
+    # The listing over every organization: the one query gives what the owners' snapshots hold.
+    mine = [(o, i["name"], (p or {}).get("bundle_version")) for o, i, p in record.all_installs() if o in owners]
+    assert mine == [(tenant, "sales", "v1")]
+    assert record.all_installs() == bundle_record.BundleRecord.all_installs(record)
 
     registry.remove_install(valkey, tenant, "sales", store=store)
     assert registry.get_install(valkey, tenant, "sales") is None

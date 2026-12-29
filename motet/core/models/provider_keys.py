@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-11
+Last Modified: 2026-12-28
 
 Description:
     The one place runtime code finds the key for a model provider call.
@@ -68,7 +68,7 @@ Notes:
       whose vault client cannot be built reads as a failed read, never as
       "no key": a tenant's call is refused rather than moved to the
       platform's key.
-    - ``purpose="status"`` (readiness, the Providers tab) skips the
+    - ``purpose="status"`` (readiness, the Model keys page) skips the
       tenant-seat and DNS checks a call makes, so the API can say whose
       key a call would use.
     - ``local`` and ``mock`` need no key; callers check
@@ -96,6 +96,16 @@ KNOWN_PROVIDERS: Tuple[str, ...] = ("openai", "anthropic", "gemini", "xai", "moo
 # Providers whose adapters honour a ``base_url`` on the key (the Gemini SDK client takes none).
 BASE_URL_PROVIDERS = frozenset(KNOWN_PROVIDERS) - {"gemini"}
 PROVIDERS_WITHOUT_API_KEY = frozenset({"mock"})
+
+# Where an admin sets a key, as a refusal says it.
+_WHERE = "in Manage, under Credentials › Model keys"
+# Finds a refusal for want of a key in a failure's text (it crosses workers as text): the caller is shown it.
+MODEL_KEY_REFUSAL_RE = re.compile(
+    r"(?:No [\w ]+ key is configured for this organization or the platform"
+    r"|This organization uses its own [\w ]+ key and has none set"
+    r"|This organization's allowance for the platform's model keys is used up for this period)"
+    r"\. An admin can add [^.]+ " + re.escape(_WHERE) + r"\."
+)
 
 PROVIDER_KEY_KIND_API_KEY = "api_key"
 
@@ -206,7 +216,7 @@ class ProviderKeyRejected(ProviderKeyError):
             provider,
             "key_rejected",
             f"{label} rejected {whose} {label} API key (HTTP {status_code}). "
-            f"Replace it on the Providers tab; the call was not retried on another key.",
+            f"Replace it {_WHERE}; the call was not retried on another key.",
         )
         self.status_code = status_code
         self.key_source = key_source
@@ -362,7 +372,7 @@ def _tenant_key(
                        errors=[e.get("msg") for e in exc.errors()])
         raise ProviderKeyRefused(
             provider, "invalid_key_document",
-            f"This organization's {_label(provider)} key is not a valid key document; set it again on the Providers tab.",
+            f"This organization's {_label(provider)} key is not a valid key document; set it again {_WHERE}.",
         ) from None
     if doc.base_url and purpose == "call":
         if not tenant_bound_process():
@@ -468,20 +478,21 @@ def resolve_provider_key(
     if not platform_fallback_allowed(tenant_id, provider):
         raise ProviderKeyRefused(
             provider, "platform_not_allowed",
-            f"No {_label(provider)} key: this organization uses its own {_label(provider)} key and has none set. "
-            "Add one on the Providers tab.",
+            f"This organization uses its own {_label(provider)} key and has none set. "
+            f"An admin can add one {_WHERE}.",
         )
     if purpose == "call" and platform_allowance_refused(tenant_id):
         raise ProviderKeyRefused(
             provider, "allowance_exhausted",
             f"This organization's allowance for the platform's model keys is used up for this period. "
-            f"Add its own {_label(provider)} key on the Providers tab, or ask the operator.",
+            f"An admin can add the organization's own {_label(provider)} key {_WHERE}.",
         )
     value = platform_key_value(provider, vault_client=client, cfg=cfg, project_id=project_id)
     if not value:
         raise ProviderKeyRefused(
             provider, "no_key",
-            f"No {_label(provider)} key is configured for this organization or the platform.",
+            f"No {_label(provider)} key is configured for this organization or the platform. "
+            f"An admin can add one {_WHERE}.",
         )
     logger.debug("provider_key_resolved", provider=provider, key_source=KeySource.PLATFORM.value, tenant_id=tenant_id)
     return ResolvedProviderKey(provider=provider, key_source=KeySource.PLATFORM, api_key=value)

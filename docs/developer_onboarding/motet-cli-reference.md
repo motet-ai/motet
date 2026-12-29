@@ -111,7 +111,7 @@ motet deploy list
 | Lint a bundle on the platform before deploying | `motet deploy validate .` |
 | Read the onboarding docs from the terminal | `motet docs search "memory policy"` / `motet docs get sdk-reference` (from the stack at the current API URL, so a running stack is needed) |
 | Script the CLI or drive it from an agent | Add `--json`; see [Machine-readable output](#machine-readable-output) |
-| Deploy a bundle (zip local dir) | `motet deploy dir-deploy .` |
+| Deploy a bundle (zip local dir) | `motet deploy dir-deploy .` (a platform admin adds `--tenant-id acme`, or `--tenant-id '*'` for every organization; `git-deploy` and `bundle hot-deploy` take it too) |
 | Deploy a bundle from git | `motet deploy git-deploy --repo-url URL --branch BRANCH --path PATH` |
 | See what a tenant may install (each bundle's type, namespace and publisher; a hosted version's runtime, SDK version and interface version) | `motet deploy packages --tenant-id acme` |
 | See the namespaces a tenant's bundles use, and their bundles | `motet deploy namespaces --tenant-id acme` |

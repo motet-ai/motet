@@ -223,7 +223,8 @@ def test_deploy_happy_path_e2e(platform_headers):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test", timeout=60) as client:
                 # Deploy (retry a few times if deployer still registering, then skip if unavailable)
-                deploy_payload = {"repo_url": repo_url, "branch": "main", "path": "."}
+                deploy_payload = {"repo_url": repo_url, "branch": "main", "path": ".",
+                                  "targeting": {"tenant_ids": ["*"]}}
                 response = await client.post(
                     "/api/v1/deploy",
                     headers=platform_headers,

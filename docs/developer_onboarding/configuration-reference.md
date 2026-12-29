@@ -222,7 +222,7 @@ MOTET_MODEL_PROVIDER=anthropic               # mock|openai|anthropic|gemini|moon
 MOTET_MODEL_NAME=claude-haiku-5-5            # Model name
 
 # Provider-Specific. The *_API_KEY settings are the platform's own keys, set on the API and
-# the platform's processes: an organization's calls use its own key (Providers tab,
+# the platform's processes: an organization's calls use its own key (**Model keys** in Manage,
 # /api/v1/providers) and fall back to these only when its provider policy allows it.
 # Seats never hold them; they ask the API for one when they need it. Only the MOTET_
 # names are read: a vendor variable such as OPENAI_API_KEY in the host environment is ignored.

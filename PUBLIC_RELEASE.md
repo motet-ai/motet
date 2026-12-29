@@ -1,13 +1,13 @@
-# Motet Release v0.7.0
+# Motet Release v0.7.1
 
-Release version: 0.7.0
-Release tag: v0.7.0
-Release date: 2026-12-28
+Release version: 0.7.1
+Release tag: v0.7.1
+Release date: 2026-12-29
 Repository: motet-ai/motet
 Runtime license: FSL-1.1-ALv2 or commercial license
 SDK and client packages license: Apache License 2.0
-FSL conversion date for this runtime release: 2028-12-28
-Source commit: 173667eab38075141c2fa2eda6bc1508213765ca
+FSL conversion date for this runtime release: 2028-12-29
+Source commit: cb5575eada668876f8eb7f43d860c115ac73ed5e
 Source tree state: clean
 Source: Clean snapshot generated from the private canonical repository
 

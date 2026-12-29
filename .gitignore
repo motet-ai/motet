@@ -33,6 +33,7 @@ tests/bundles/runs/
 # Env / Secrets
 .env
 .env.*
+!.env.example
 *.key
 *.pem
 tls/
@@ -106,6 +107,7 @@ tmp/
 # Environment & secrets
 .env
 .env.*
+!.env.example
 *.env
 # Committed per-stack deployer settings (no secrets; see hosting/aws/ec2/README.md)
 !hosting/aws/ec2/stacks/*.env

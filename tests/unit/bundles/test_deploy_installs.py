@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-28
 
 Description:
     The deploy commands over a bundle registry per tenant. A publish writes
@@ -81,6 +81,7 @@ import base64
 import io
 import re
 import tarfile
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
@@ -1281,7 +1282,7 @@ def _put_to_sleep(stack: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tenan
         return _call
 
     for name in ("get", "mget", "set", "delete", "exists", "smembers", "sismember", "sadd", "srem", "scard",
-                 "zrange", "zrevrange", "zadd", "zrem", "zscore", "hget", "hgetall", "hset", "hmget", "incr"):
+                 "zrange", "zrevrange", "zadd", "zrem", "zscore", "hget", "hgetall", "hexists", "hset", "hmget", "incr"):
         if hasattr(stack.redis, name):
             monkeypatch.setattr(stack.redis, name, _guard(getattr(stack.redis, name)))
     return reached
@@ -1300,6 +1301,99 @@ def test_a_publish_reads_a_sleeping_publishers_packages_from_the_record(stack, m
     assert result["deploy_status"] == "complete" and result["installed_for"] == ["acme"]
     # globex's Valkey was asked (and answered ASLEEP) only for what the record then answered.
     assert set(reached) <= {"smembers", "zrange", "get"}, reached
+
+
+def test_an_install_from_a_sleeping_publisher_reads_its_withdrawals_from_the_record(stack, monkeypatch) -> None:
+    """Installing a vendor's package does not wake the vendor, and a version it withdrew stays refused.
+
+    On the S3 artifact store: it keeps a package file's metadata in the vendor's Valkey too.
+    """
+    from tests.unit.core.artifacts.test_s3_artifact_store import FakeS3Client, _make_store
+
+    files = _make_store(stack.redis, FakeS3Client())
+    monkeypatch.setattr(registry, "_artifact_store", lambda store=None: files)
+    _publish(stack, "g1", ["globex"], publisher="globex", available_to=["acme"])
+    _publish(stack, "g2", ["globex"], publisher="globex", available_to=["acme"])
+    registry.withdraw_package(stack.redis, publisher="globex", name="sales", bundle_version="g1", reason="GHSA-1")
+    _put_to_sleep(stack, monkeypatch, "globex")
+    assert registry.is_withdrawn(stack.redis, "globex", "sales", "g1")
+    assert not registry.is_withdrawn(stack.redis, "globex", "sales", "g2")
+    assert registry.withdrawn(stack.redis, "globex", "sales")["g1"]["reason"] == "GHSA-1"
+
+    def install(version: str) -> Dict[str, Any]:
+        return deploy_mod.install_bundle.__wrapped__(deploy_models.InstallBundleData(
+            bundle_id="sales", bundle_version=version, tenant_ids=["acme"], publisher="globex"), _PLATFORM)
+
+    with pytest.raises(deploy_models.BundleDeployError, match="GHSA-1"):
+        install("g1")
+    steps: List[Any] = []
+    do_child = deploy_mod._do_child
+    monkeypatch.setattr(deploy_mod, "_do_child", lambda motet, command, data: (
+        steps.append(data), do_child(motet, command, data))[1])
+    install("g2")
+    # The publish it hands over to runs as acme's work alone.
+    assert [(s.publisher, s.already_published) for s in steps] == [("globex", True)]
+    assert registry.get_install(stack.redis, "acme", "sales").bundle_version == "g2"
+    assert registry.fetch_package_bytes(stack.redis, "acme", "sales", "g2")
+
+
+@pytest.mark.parametrize("wakes", [True, False])
+def test_a_withdrawal_wakes_a_sleeping_tenant_to_remove_its_idle_copy(stack, monkeypatch, wakes: bool) -> None:
+    """The copy's file goes with its record; a tenant that does not wake keeps both, and the answer says so.
+
+    A sleeping tenant that runs the version is marked from the record and stays asleep.
+    """
+    from motet.core.distributed import tenant_valkey_sleep
+    from tests.unit.core.artifacts.test_s3_artifact_store import FakeS3Client, _make_store
+
+    files = _make_store(stack.redis, FakeS3Client())
+    monkeypatch.setattr(registry, "_artifact_store", lambda store=None: files)
+    _publish(stack, "g1", ["acme", "initech"], publisher="globex", available_to=["acme", "initech"])
+    _publish(stack, "g2", ["acme"], publisher="globex", available_to=["acme", "initech"])
+    copy = registry.get_package(stack.redis, "acme", "sales", "g1")
+    objects = [k for k in files._transport.list_keys("") if copy.artifact_id in k]
+    assert objects
+    awake = {name: getattr(stack.redis, name) for name in dir(stack.redis) if name in (
+        "get", "mget", "set", "delete", "exists", "smembers", "sismember", "sadd", "srem", "scard", "zrange", "zrevrange",
+        "zadd", "zrem", "zscore", "hget", "hgetall", "hexists", "hset", "hmget", "incr")}
+    _put_to_sleep(stack, monkeypatch, "acme")
+    _put_to_sleep(stack, monkeypatch, "initech")
+    woken: List[str] = []
+    waking = tenant_valkey_sleep.waking
+
+    @contextmanager
+    def _waking(*tenants: Any) -> Any:
+        woken.extend(tenants)
+        with waking(*tenants):
+            if wakes:
+                for name, method in awake.items():
+                    monkeypatch.setattr(stack.redis, name, method)
+            yield
+
+    monkeypatch.setattr(tenant_valkey_sleep, "waking", _waking)
+    result = deploy_mod.withdraw_bundle.__wrapped__(deploy_models.WithdrawBundleData(
+        bundle_id="sales", bundle_version="g1", publisher="globex", reason="GHSA-1"), _PLATFORM)
+    assert woken == ["acme"] and result["running"] == ["initech"]
+    left = [k for k in files._transport.list_keys("") if copy.artifact_id in k]
+    held = registry.get_package(stack.redis, "acme", "sales", "g1")
+    if wakes:
+        assert (result["copies_removed"], result["copies_kept"]) == (["acme"], [])
+        assert left == [] and held is None
+    else:
+        assert (result["copies_removed"], result["copies_kept"]) == ([], ["acme"])
+        assert left == objects and held is not None
+
+
+def test_a_withdrawal_stops_waking_tenants_when_its_time_is_up(stack, monkeypatch) -> None:
+    """What it did not reach keeps its copy and is named; the publisher's version is withdrawn all the same."""
+    _publish(stack, "g1", ["acme"], publisher="globex", available_to=["acme"])
+    _publish(stack, "g2", ["acme"], publisher="globex", available_to=["acme"])
+    monkeypatch.setattr(deploy_mod, "_IDLE_COPIES_SECONDS", 0.0)
+    result = deploy_mod.withdraw_bundle.__wrapped__(deploy_models.WithdrawBundleData(
+        bundle_id="sales", bundle_version="g1", publisher="globex"), _PLATFORM)
+    assert (result["copies_removed"], result["copies_kept"]) == ([], ["acme"])
+    assert registry.get_package(stack.redis, "acme", "sales", "g1") is not None
+    assert registry.get_package(stack.redis, "globex", "sales", "g1") is None
 
 
 def test_a_sleeping_publishers_namespace_still_refuses_another_publisher(stack, monkeypatch) -> None:

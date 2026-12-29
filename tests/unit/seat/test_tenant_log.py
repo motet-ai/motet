@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-17
+Last Modified: 2026-12-29
 
 Description:
     The guest's tenant channel (ADR-0160): ``emit`` does nothing outside a
@@ -37,6 +37,9 @@ Usage:
 Notes:
     - ``_LogServer`` is a local HTTP server standing in for the slot's
       identity server; ``_reset`` empties the module's queue and secrets.
+    - ``only_flush_sends`` keeps the log's background sender out of a test,
+      so what ``flush`` sends, and in how many batches, does not depend on
+      timing. One test lets the background sender run.
 """
 
 from __future__ import annotations
@@ -45,6 +48,7 @@ import asyncio
 import io
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List
 
@@ -107,7 +111,19 @@ def _text(entry: Dict[str, Any]) -> str:
 
 
 @pytest.fixture
-def server(monkeypatch: pytest.MonkeyPatch) -> Iterator[_LogServer]:
+def only_flush_sends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The background sender wakes every half second and could take a test's first line before its second is queued.
+
+    Its thread may already run (an earlier test's), so its sends are
+    skipped rather than its start.
+    """
+    send = tenant_log._send_batch
+    monkeypatch.setattr(tenant_log, "_send_batch",
+                        lambda: threading.current_thread() is not tenant_log._thread and send())
+
+
+@pytest.fixture
+def server(monkeypatch: pytest.MonkeyPatch, only_flush_sends: None) -> Iterator[_LogServer]:
     _reset()
     log_server = _LogServer()
     monkeypatch.setenv("MOTET_TENANT_LOG_URL", log_server.url)
@@ -124,6 +140,21 @@ def test_outside_a_seat_nothing_is_queued(monkeypatch: pytest.MonkeyPatch) -> No
     assert not tenant_log._queue
     monkeypatch.setenv("MOTET_SEAT_LIFECYCLE_BACKEND", "firecracker")
     assert tenant_log.enabled() and tenant_log.log_url().endswith(":16380/log")
+
+
+def test_a_line_is_sent_without_a_flush(monkeypatch: pytest.MonkeyPatch) -> None:
+    _reset()
+    log_server = _LogServer()
+    monkeypatch.setenv("MOTET_TENANT_LOG_URL", log_server.url)
+    try:
+        tenant_log.emit("sent on its own", source="runtime")
+        deadline = time.monotonic() + 20.0
+        while not log_server.lines and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert [e["line"] for e in log_server.lines] == ["sent on its own"]
+    finally:
+        log_server.server.shutdown()
+        _reset()
 
 
 def test_a_failure_line_names_the_error_never_its_message(server: _LogServer) -> None:
@@ -331,7 +362,8 @@ def test_a_workspace_command_goes_in_under_its_caller(monkeypatch: pytest.Monkey
         ("warn", "stderr", "cmd-3")]
 
 
-def test_a_docker_seat_appends_to_its_inbox_by_day_and_stops_at_the_cap(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_a_docker_seat_appends_to_its_inbox_by_day_and_stops_at_the_cap(
+        monkeypatch: pytest.MonkeyPatch, tmp_path, only_flush_sends: None) -> None:
     _reset()
     monkeypatch.delenv("MOTET_TENANT_LOG_URL", raising=False)
     monkeypatch.delenv("MOTET_SEAT_LIFECYCLE_BACKEND", raising=False)

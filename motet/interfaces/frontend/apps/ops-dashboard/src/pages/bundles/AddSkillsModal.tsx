@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-12
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     Makes a skills package from Agent Skills folders that live elsewhere:
@@ -22,6 +22,7 @@
 import { useState } from "react";
 import { Alert, Button, Descriptions, Input, Modal, Radio, Select, Space, Table, Tag, Typography, Upload } from "antd";
 import { UploadOutlined } from "@ant-design/icons";
+import { publishFor, publishTargeting } from "../../api/bundleRules";
 import { previewSkillsImport, publishSkillsImport, type DeployResult, type SkillsImportPreview, type SkillsImportSkill } from "../../api/deploy";
 import { errorText } from "../../api/http";
 
@@ -29,8 +30,9 @@ const { Text } = Typography;
 
 interface AddSkillsModalProps {
   open: boolean;
-  /** The organization the package is published into and installed for; null publishes into the platform's registry. */
+  /** The organization the package is published into and installed for; null publishes into the platform's registry, for every one. */
   tenantId: string | null;
+  platformAdmin: boolean;
   onClose: () => void;
   onPublished: (result: DeployResult) => void;
 }
@@ -38,7 +40,7 @@ interface AddSkillsModalProps {
 type SourceKind = "git" | "zip";
 type NetworkKind = "none" | "open" | "hosts";
 
-export function AddSkillsModal({ open, tenantId, onClose, onPublished }: AddSkillsModalProps) {
+export function AddSkillsModal({ open, tenantId, platformAdmin, onClose, onPublished }: AddSkillsModalProps) {
   const [kind, setKind] = useState<SourceKind>("git");
   const [gitUrl, setGitUrl] = useState("");
   const [ref, setRef] = useState("main");
@@ -73,10 +75,9 @@ export function AddSkillsModal({ open, tenantId, onClose, onPublished }: AddSkil
     data.append("network", networkValue);
     if (digest) {
       data.append("source_digest", digest);
-      if (tenantId) {
-        data.append("publisher", tenantId);
-        data.append("targeting", JSON.stringify({ tenant_ids: [tenantId] }));
-      }
+      if (tenantId) data.append("publisher", tenantId);
+      const targeting = publishTargeting(tenantId, platformAdmin);
+      if (targeting) data.append("targeting", JSON.stringify(targeting));
     }
     return data;
   };
@@ -131,7 +132,7 @@ export function AddSkillsModal({ open, tenantId, onClose, onPublished }: AddSkil
             {answer ? "Preview again" : "Preview"}
           </Button>
           <Button type="primary" onClick={publish} loading={busy && !!answer} disabled={!answer || !answer.passed}>
-            Publish{tenantId ? ` for ${tenantId}` : ""}
+            Publish{publishFor(tenantId, platformAdmin)}
           </Button>
         </Space>
       }

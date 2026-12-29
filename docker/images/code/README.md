@@ -55,7 +55,9 @@ toolchain and takes several minutes.
   so a local workspace runs it with no setting.
 - **Deployed stacks:** the deployer builds `code-stack:<content hash of the
   Dockerfile and NOTICES>` in the stack's registry and writes
-  `MOTET_IMAGE_STACK_CODE=<that ref>` to the host's `.env`. Firecracker seats
+  `MOTET_IMAGE_STACK_CODE=<that ref>` to the host's `.env`. The one-shot
+  `code-stack` service keeps that image on the main host, where bundles'
+  exec images build on it. Firecracker seats
   receive the pin with each start, and the platform has the host export the
   stack's disk when it boots on the new pin.
 - **Any other registry:** set `MOTET_IMAGE_STACK_CODE=<ref>` on the API,

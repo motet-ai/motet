@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-09
+Last Modified: 2026-12-28
 
 Description:
     Unit tests for `motet deploy`: the confirmation prompts of the
@@ -252,7 +252,8 @@ def test_deploy_publish_names_the_publisher_and_who_may_install(monkeypatch: pyt
 def test_deploy_withdraw_confirms_and_posts(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _capture_api(monkeypatch, {
         "bundle_id": "sales", "publisher": "vendor", "bundle_version": "abc123def456", "manifest_version": "1.2.0",
-        "running": ["acme", "globex"], "copies_removed": ["initech"]})
+        "running": ["acme", "globex"], "copies_removed": ["initech"],
+        "copies_kept": ["umbrella"]})
     runner = CliRunner()
     result = runner.invoke(deploy_group, ["withdraw", "sales", "--version", "abc123def456", "--api-url", "http://localhost:8000"],
                            input="n\n")
@@ -263,6 +264,7 @@ def test_deploy_withdraw_confirms_and_posts(monkeypatch: pytest.MonkeyPatch) -> 
     assert calls[0]["method"] == "POST" and calls[0]["url"] == "http://localhost:8000/api/v1/deploy/sales/withdraw"
     assert calls[0]["json"] == {"bundle_version": "abc123def456", "publisher": "vendor", "reason": "CVE"}
     assert "still running it: acme, globex" in result.output and "copies removed from: initech" in result.output
+    assert "unused copies kept" in result.output and "umbrella" in result.output
 
 
 def test_deploy_history_prints_what_happened(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -388,3 +390,23 @@ def test_deploy_list_shows_each_hosted_installs_runtime_sdk_and_interface(monkey
     assert result.exit_code == 0, result.output
     assert "runtime: python3.14  sdk 0.9.0  interface 1" in result.output
     assert result.output.count("runtime:") == 1
+
+
+def test_a_publish_names_the_organizations_it_is_for_and_says_them_back(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    calls = _capture_api(monkeypatch, {"bundle_id": "sales", "status": "complete", "installed_for": ["acme"]})
+    (tmp_path / "manifest.yaml").write_text("name: sales\n", encoding="utf-8")
+    published = CliRunner().invoke(deploy_group, ["dir-deploy", str(tmp_path), "--tenant-id", "acme"])
+    assert published.exit_code == 0 and "installed for: acme" in published.output, published.output
+    assert json.loads(calls[0]["data"]["targeting"]) == {"tenant_ids": ["acme"]}
+    CliRunner().invoke(deploy_group, ["git-deploy", "--repo-url", "u", "--branch", "main", "--path", ".", "--tenant-id", "*"])
+    assert calls[1]["json"]["targeting"] == {"tenant_ids": ["*"]}
+    # Without one the platform decides: an organization's own admin publishes for their own.
+    CliRunner().invoke(deploy_group, ["dir-deploy", str(tmp_path)])
+    assert not calls[2]["data"]
+
+
+def test_every_organization_is_said_in_words(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    _capture_api(monkeypatch, {"bundle_id": "sales", "status": "complete", "installed_for": ["*"]})
+    (tmp_path / "manifest.yaml").write_text("name: sales\n", encoding="utf-8")
+    published = CliRunner().invoke(deploy_group, ["dir-deploy", str(tmp_path), "--tenant-id", "*"])
+    assert "installed for: every organization" in published.output

@@ -194,7 +194,7 @@ views.package_listing(redis, "acme")                             # what acme may
 
 A publisher's package versions (`get_package`, `list_versions`, `list_packages`) are read from the record while its tenant Valkey sleeps, so a publish's namespace checks, a listing or the gallery never wake it.
 
-A withdrawn version is recorded in its publisher's registry (`withdrawn:{bundle}`), so `publish_package` and `install_package` refuse it; `mark_install_withdrawn` sets a running tenant's install status and history to `withdrawn`.
+A withdrawn version is recorded in its publisher's registry (`withdrawn:{bundle}`), so `publish_package` and `install_package` refuse it; `mark_install_withdrawn` sets a running tenant's install status and history to `withdrawn`. The withdrawal wakes each tenant that holds an unused copy to remove its record and file; one that does not wake keeps both (`copies_kept`).
 
 A package's bytes are in the artifact store (`MOTET_ARTIFACT_STORE_BACKEND`), under the owner's tenant. The rows are in Postgres (`bundle_record.py`, schema `catalog`), written by the platform worker and the API: each write is one transaction on one owner, and then `bundle_projection.py` projects the owner's registry into Valkey under `{owner}:bundle_registry:` at the record's revision. Every reader, a seat included, reads Valkey through the usual client (a seat through the gateway); a seat writes one row there, its own report. The platform worker's `imf.catalog.project` rebuilds an owner Valkey lost and advances its generation.
 

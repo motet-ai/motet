@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-28
 
 Description:
     Random sequences of what happens to a tenant Valkey's volume across
@@ -469,3 +469,79 @@ def test_a_lost_hosts_late_upload_never_takes_the_place_of_what_was_written_sinc
     world.look()
     world.start(on=third)
     assert world.running_on() == third and world.hosts[third].writes() == [1, 3]
+
+
+def _downloads(world: World) -> List[str]:
+    """The bucket objects of the volume and its versions fetched to a file so far."""
+    return [c[-2] for c in world.cloud.commands if c[:3] == ["aws", "s3", "cp"] and c[-2].startswith("s3://") and c[-1] != "-"
+            and "valkey" in c[-2]]
+
+
+def _released_on(world: World, host_id: str) -> None:
+    """The seat ran on ``host_id``, wrote, and was put to sleep there with its memory saved."""
+    world.steps.append("slept")
+    world.start(on=host_id)
+    world.write()
+    result = world.fleet.hibernate_seat(SEAT, "acme", force=True)
+    assert result.get("success"), result
+
+
+@pytest.mark.parametrize("world", [0], indirect=True)
+def test_a_moved_valkeys_files_are_on_its_new_host_before_it_wakes_there(world: World) -> None:
+    """G606: the first wake after a move downloaded them, longer than a login waits."""
+    first, second, _third = HOSTS
+    _released_on(world, first)
+    report = world.fleet.move_tenant("acme", second, wait_seconds=1.0)
+    assert report["moved"] == [SEAT] and report["valkey_pull"]["success"], report
+    assert (report["valkey_pull"]["version"], report["valkey_pull"]["volume"]) == ("here", "present")
+    assert world.hosts[second].writes() == [1] and not world.hosts[second].runs
+    fetched = _downloads(world)
+    assert fetched
+    world.start(on=second)
+    assert world.running_on() == second and _downloads(world) == fetched  # the wake fetched nothing more
+    assert not str(world.hosts[second].agent.seats[SEAT].snapshot_id).startswith("valkey.")  # from its own memory, not a golden
+
+
+@pytest.mark.parametrize("world", [0], indirect=True)
+def test_files_fetched_for_a_move_that_did_not_happen_are_never_opened_as_the_newest(world: World) -> None:
+    """The Valkey wakes where it was after the target fetched its files, and writes on: the target's copy is an old one."""
+    first, second, _third = HOSTS
+    _released_on(world, first)
+    rehome = world.registry.rehome
+    world.monkeypatch.setattr(world.registry, "rehome", lambda *a, **k: None)
+    report = world.fleet.move_tenant("acme", second, wait_seconds=1.0)
+    world.monkeypatch.setattr(world.registry, "rehome", rehome)
+    assert report["note"] == "not_moved" and world.hosts[second].writes() == [1]
+    world.start(on=first)
+    world.write()
+    world.release()
+    world.upload(of=first)
+    world.check_bucket()
+    world.start(on=second)
+    assert world.running_on() == second and world.hosts[second].writes() == [1, 2]
+
+
+@pytest.mark.parametrize("world", [0], indirect=True)
+def test_a_target_that_cannot_fetch_ahead_still_takes_the_move(world: World) -> None:
+    first, second, _third = HOSTS
+    _released_on(world, first)
+    from motet_firecracker.vm import FirecrackerHost
+
+    world.monkeypatch.setattr(FirecrackerHost, "pull_ahead", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no disk")))
+    from fastapi.testclient import TestClient
+    from motet_firecracker import webhook
+
+    host = world.hosts[second]
+    real_call = host.call
+
+    def call(method: str, path: str, body: Any) -> Any:
+        if path != "/shelf/pull":
+            return real_call(method, path, body)
+        webhook._host = host.agent
+        return TestClient(webhook.app, raise_server_exceptions=False).request(method, path, json=body)
+
+    world.monkeypatch.setattr(host, "call", call)
+    report = world.fleet.move_tenant("acme", second, wait_seconds=1.0)
+    assert report["moved"] == [SEAT] and not report["valkey_pull"]["success"] and "500" in report["valkey_pull"]["error"]
+    world.start(on=second)
+    assert world.running_on() == second and world.hosts[second].writes() == [1]

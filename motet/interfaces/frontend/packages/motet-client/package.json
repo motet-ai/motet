@@ -1,6 +1,6 @@
 {
   "name": "@motet/client",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Put Motet's agents in your own app: chat turns as a stream, conversations, approvals and sign-ins, with no UI framework.",
   "license": "Apache-2.0",
   "private": true,

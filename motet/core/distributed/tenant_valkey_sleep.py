@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-23
+Last Modified: 2026-12-28
 
 Description:
     With sleep on (``MOTET_TENANT_VALKEY_SLEEP``), a tenant's own Valkey
@@ -235,12 +235,16 @@ def exit_waking(token: contextvars.Token) -> None:
 
 
 def command_tenants(command: Any) -> List[str]:
-    """The tenants a platform command acts for, by its data: ``tenant_id``, ``tenant_ids``, ``targeting.tenant_ids``.
+    """The tenants a platform command acts for, by its data: ``tenant_id``, ``tenant_ids``, ``targeting.tenant_ids``,
+    and ``publisher`` where the data says the command works in that registry (``works_in_publisher``).
 
     The platform's own commands run under the platform tenant and name the
     tenants they act on in their data (ensure acme's seat, propagate a
-    bundle to acme): that is those tenants' work. A command that names none
-    (a shared publish) is nobody's and wakes no one.
+    bundle to acme): that is those tenants' work. A publish is its
+    publisher's work too, whoever it installs for: it reads and writes that
+    registry's claims. An install only names the publisher it takes a
+    version from, which stays asleep (the registry's record answers). A
+    command that names no tenant (a shared publish) wakes no one.
     """
     data = getattr(command, "data", None)
 
@@ -248,7 +252,8 @@ def command_tenants(command: Any) -> List[str]:
         return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
     found: List[str] = []
-    for value in (_get(data, "tenant_id"), *(_get(data, "tenant_ids") or ()),
+    publisher = _get(data, "publisher") if getattr(data, "works_in_publisher", False) is True else None
+    for value in (_get(data, "tenant_id"), publisher, *(_get(data, "tenant_ids") or ()),
                   *(_get(_get(data, "targeting"), "tenant_ids") or ())):
         tid = normalize_tenant_id(str(value)) if isinstance(value, str) else ""
         if tid and tid not in found:

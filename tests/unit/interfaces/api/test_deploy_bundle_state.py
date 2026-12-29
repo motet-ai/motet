@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-10-27
+Last Modified: 2026-12-28
 
 Description:
     ``registry_views.bundle_state`` folds the workers' reports into the one
@@ -96,3 +96,56 @@ def test_a_platform_admin_sees_the_workers_too(as_who: Any) -> None:
     status = client.get("/api/v1/deploy/acme.demo/status", params={"tenant_id": "acme"}).json()
     for body in (listed, status):
         assert body["state"] == "failed" and body["worker_state"] == WORKERS
+
+
+# --- every organization's bundles, in one list ---
+
+
+def _install(record: Any, owner: str, name: str, *, shared: bool = False, depends_on: Any = ()) -> None:
+    def fn(tx: Any) -> None:
+        tx.put_package(name, "v2", {"name": name, "bundle_version": "v2", "publisher": "platform",
+                                    "catalog": {"bundle_version": "", "agents": ["a"], "depends_on": list(depends_on)}}, 1.0)
+        tx.put_install(name, {"name": name, "bundle_version": "v2", "publisher": "platform", "shared": shared})
+
+    record.write(owner, fn)
+
+
+@pytest.fixture
+def every(as_who: Any, memory_bundle_record: Any) -> Iterator[Any]:
+    _install(memory_bundle_record, "platform", "weather", shared=True)
+    _install(memory_bundle_record, "acme", "weather", shared=True)
+    _install(memory_bundle_record, "acme", "crm", depends_on=["weather", "ledger"])
+    _install(memory_bundle_record, "operator", "github")
+    read: list = []
+
+    def _reports(_redis: Any, owner: str, _workers: Any) -> Dict[str, Any]:
+        read.append(owner)
+        held = {"bundle_version": "v2", "load_status": "failed", "error": "boom"}
+        return {"core_acme-1": {"bundles": {"crm": held}}} if owner == "acme" else {}
+
+    with patch("motet.core.bundles.registry_views.live_workers", return_value=["core_acme-1"]), \
+            patch("motet.core.bundles.registry_views.reports", side_effect=_reports), \
+            patch("motet.core.distributed.tenant_valkey_sleep.awake_only",
+                  side_effect=lambda owners: [o for o in owners if o != "operator"]):
+        yield read
+
+
+def test_a_platform_admin_lists_every_organizations_bundles(as_who: Any, every: Any) -> None:
+    """2026-12-28: with every organization in scope the list was the operator's alone, beside an Undeploy for all."""
+    as_who(["motet-admin"], tenant="operator")
+    answer = client.get("/api/v1/deploy", params={"tenant_id": "__all__"}).json()
+    rows = {(b["tenant_id"], b["bundle_id"]): b for b in answer["bundles"]}
+    # The operator's Valkey sleeps: its bundle is listed, and its registry is not read.
+    assert set(rows) == {("platform", "weather"), ("acme", "weather"), ("acme", "crm"), ("operator", "github")}
+    assert answer["total"] == 4 and every == ["acme", "platform"]
+    crm = rows[("acme", "crm")]
+    assert (crm["state"], crm["state_error"], list(crm["worker_state"])) == ("failed", "boom", ["core_acme-1"])
+    assert crm["missing_dependencies"] == ["ledger"] and crm["catalog"]["agents"] == ["a"]
+    assert (crm["bundle_version"], crm["catalog"]["bundle_version"]) == ("v2", "v2")  # the version the page shows
+    assert rows[("operator", "github")]["state"] == "installed" and rows[("platform", "weather")]["shared"] is True
+
+
+def test_anyone_elses_every_organization_is_its_own(as_who: Any, every: Any) -> None:
+    as_who(["tenant-admin"])
+    listed = client.get("/api/v1/deploy", params={"tenant_id": "__all__"}).json()["bundles"]
+    assert [b["bundle_id"] for b in listed] == [ENTRY["bundle_id"]] and "tenant_id" not in listed[0]

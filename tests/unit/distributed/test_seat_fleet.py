@@ -5,7 +5,7 @@ Copyright (c) 2024-2025 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-25
+Last Modified: 2026-12-28
 
 Description:
     The fleet is one backend over one Firecracker backend per host row: an
@@ -1369,6 +1369,36 @@ def test_a_moved_valkey_is_reached_at_its_new_hosts_gateway_and_its_old_host_let
     fields = registry.get("valkey_acme").fields
     assert (fields["gateway_host"], fields["gateway_port"], fields["service_host"]) == ("10.99.0.2", "6390", "10.77.3.2")
     assert forgotten == ["acme"]
+
+
+def test_a_moves_target_fetches_the_valkeys_files_after_the_pushes_and_before_the_hand_off(
+        monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:
+    """G606: a login held at the target's gateway waited for the download, and failed when that took over 30 s."""
+    monkeypatch.setenv("MOTET_LIFECYCLE_FC_HOSTS", "fc-host-1=http://a:9400,fc-host-2=http://b:9400")
+    fleet = _fleet(registry, monkeypatch)
+    hosts = fleet.backends()
+    _released_valkey_tenant(registry, monkeypatch)
+    pushed_when_asked: List[int] = []
+    target = hosts["fc-host-2"]
+
+    def pull_ahead(snapshot_id: str, **kwargs: Any) -> Dict[str, Any]:
+        target.calls.append(("pull_ahead", (snapshot_id,), kwargs))
+        pushed_when_asked.append(len([c for c in hosts["fc-host-1"].calls if c[0] == "push_snapshot"]))
+        return {"success": True, "version": "here", "volume": "present"}
+
+    monkeypatch.setattr(target, "pull_ahead", pull_ahead, raising=False)
+    report = fleet.move_tenant("acme", "fc-host-2", wait_seconds=1.0)
+    assert pushed_when_asked == [2]  # the worker's and the Valkey's
+    assert [c[0] for c in target.calls if c[0] in ("pull_ahead", "hand_off_tenant_valkey")] == ["pull_ahead", "hand_off_tenant_valkey"]
+    [asked] = [c for c in target.calls if c[0] == "pull_ahead"]  # the Valkey's only: no login waits for a worker's files
+    assert asked[1] == ("valkey-valkey_acme-1726400500",) and asked[2]["volume_id"] == "valkey_acme"
+    assert report["valkey_pull"]["success"] and sorted(report["moved"]) == ["core_w1", "valkey_acme"]
+    # Back, with a host that cannot fetch: the move goes on, and says so.
+    monkeypatch.setattr(hosts["fc-host-1"], "pull_ahead", lambda *a, **k: {"success": False, "note": "timed_out", "error": "slow"},
+                        raising=False)
+    back = fleet.move_tenant("acme", "fc-host-1", wait_seconds=1.0)
+    assert sorted(back["moved"]) == ["core_w1", "valkey_acme"] and back["errors"] == {}
+    assert back["valkey_pull"]["note"] == "timed_out" and not back["valkey_pull"]["success"]
 
 
 def test_a_move_whose_target_takes_no_valkey_hand_off_moves_no_seat(monkeypatch: pytest.MonkeyPatch, registry: SeatRegistry) -> None:

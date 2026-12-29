@@ -674,10 +674,12 @@ def move_tenant(
     seat's host push its version and volume to the bucket, waits for the
     pushes, and re-homes every record to ``host_id`` (the least loaded
     active host when empty), the Valkey's with its volume, or none when one
-    is not in the bucket in time or a seat still runs. The tenant's next
-    ensure wakes on the target, which pulls what it lacks and restores
-    warm. Needs a fleet (``move_tenant`` on the backend).
+    is not in the bucket in time or a seat still runs. The target fetches
+    the Valkey's files before it is handed the Valkey (``valkey_pull`` says
+    how that went; a failed one stops nothing). The tenant's next ensure
+    wakes on the target, which pulls what it lacks and restores warm. Needs a fleet (``move_tenant`` on the backend).
     """
+    from motet.core.distributed.seats.backends_fleet import MOVE_PULL_WAIT_S
     from motet.core.distributed.seats.lifecycle import get_lifecycle_service
 
     tid = normalize_tenant_id(tenant_id)
@@ -689,8 +691,9 @@ def move_tenant(
     records = get_seat_registry().list(tenant_id=tid)
     # One lock across the release and the re-homing: a wake in between would
     # start a seat on the old host while its record was being moved. The
-    # pushes run at once, a few at a time; the lock outlasts them all.
-    ttl = int(600 + MOVE_VALKEY_WAIT_S + push_wait_seconds * max(1, len(records)))
+    # pushes run at once, a few at a time, then the target fetches the Valkey;
+    # the lock outlasts them all.
+    ttl = int(600 + MOVE_VALKEY_WAIT_S + MOVE_PULL_WAIT_S + push_wait_seconds * max(1, len(records)))
 
     def _move() -> Dict[str, Any]:
         # The Valkey goes with the seats or nothing moves: a worker re-homed

@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-11
+Last Modified: 2026-12-28
 
 Description:
     Distributed commands for the bundle-based deployment pipeline.
@@ -2562,6 +2562,7 @@ def _install_version(
     holders = [publisher, *tenant_ids]
     package = None
     artifact_bytes: Optional[bytes] = None
+    held_by = ""
     for holder in dict.fromkeys(holders):
         package = registry.get_package(redis_client, holder, bundle_id, bundle_version)
         if package is not None and package.publisher != publisher:
@@ -2569,6 +2570,7 @@ def _install_version(
         if package is not None:
             artifact_bytes = registry.fetch_package_bytes(redis_client, holder, bundle_id, bundle_version)
             if artifact_bytes:
+                held_by = holder
                 break
     if package is not None:
         _require_publishable(bundle_id, package.catalog, publisher)
@@ -2595,6 +2597,8 @@ def _install_version(
             catalog=dict(package.catalog) or None,
             publisher=publisher,
             mcp_review=mcp_review,
+            # From a tenant's copy, the publish writes the file back into the publisher's store: its Valkey wakes.
+            already_published=held_by == publisher,
         ),
     )
 
@@ -3054,6 +3058,42 @@ def _require_mcp_review(bundle_id: str, catalog: Optional[Dict[str, Any]], revie
                                 details={"bundle_id": bundle_id})
 
 
+# How long a withdrawal goes on waking tenants for their idle copies: with one last wake it ends within its timeout.
+_IDLE_COPIES_SECONDS = 60.0
+
+
+def _remove_idle_copies(redis_client: Any, tenants: List[str], bundle_id: str, bundle_version: str) -> Tuple[List[str], List[str]]:
+    """Remove each tenant's idle copy of a withdrawn version, waking that tenant; who lost it, and who kept it.
+
+    A package file's metadata and listing are in its owner's Valkey, so a
+    sleeping owner's file cannot be deleted. A tenant that does not wake,
+    or is not reached in time, keeps the record beside the file.
+    """
+    import time
+
+    from motet.core.bundles import bundle_registry as registry
+    from motet.core.distributed.tenant_valkey_sleep import waking
+
+    removed: List[str] = []
+    kept: List[str] = []
+    deadline = time.monotonic() + _IDLE_COPIES_SECONDS
+    for tenant in tenants:
+        if time.monotonic() >= deadline:
+            kept.append(tenant)
+            continue
+        try:
+            with waking(tenant):
+                redis_client.get(registry.generation_key(tenant))  # the login that wakes it, before the record changes
+                registry.delete_package(redis_client, tenant, bundle_id, bundle_version)
+        except Exception as exc:
+            logger.warning("withdraw_bundle_copy_kept", tenant_id=tenant, bundle_id=bundle_id,
+                           bundle_version=bundle_version, error=str(exc), error_type=type(exc).__name__)
+            kept.append(tenant)
+        else:
+            removed.append(tenant)
+    return removed, kept
+
+
 @motet.command(
     description="Withdraw a package version from its publisher's registry; tenants that run it keep running and are told.",
     timeout_seconds=120,
@@ -3068,7 +3108,9 @@ def withdraw_bundle(data: WithdrawBundleData, motet: Any = None) -> Dict[str, An
     tenants that run it keep running: their install's status and history
     say ``withdrawn``, with the reason. A tenant that holds the version
     without running it (a kept older version) loses its copy, since a
-    rollback to it is refused.
+    rollback to it is refused: that tenant's Valkey is woken for it, since
+    it lists the file. One that cannot be woken keeps its copy, record and
+    file (``copies_kept``), until its older versions are collected.
     """
     _require_platform_caller(motet, "core.withdraw_bundle")
     motet = get_motet_context()
@@ -3089,7 +3131,7 @@ def withdraw_bundle(data: WithdrawBundleData, motet: Any = None) -> Dict[str, An
 
     from_whom = registry.installed_publishers(redis_client, data.bundle_id)
     running: List[str] = []
-    copies_removed: List[str] = []
+    idle: List[str] = []
     for tenant, version in sorted(registry.installed_tenants(redis_client, data.bundle_id).items()):
         if from_whom.get(tenant, publisher) != publisher:
             continue
@@ -3097,10 +3139,12 @@ def withdraw_bundle(data: WithdrawBundleData, motet: Any = None) -> Dict[str, An
             registry.mark_install_withdrawn(redis_client, tenant, data.bundle_id, reason=data.reason, by=asked_by)
             running.append(tenant)
         elif tenant != publisher and registry.get_package(redis_client, tenant, data.bundle_id, data.bundle_version):
-            registry.delete_package(redis_client, tenant, data.bundle_id, data.bundle_version)
-            copies_removed.append(tenant)
+            idle.append(tenant)
+    # Last: waking a tenant can be slow, and every install that runs the version is marked by now.
+    copies_removed, copies_kept = _remove_idle_copies(redis_client, idle, data.bundle_id, data.bundle_version)
     logger.warning("withdraw_bundle_complete", bundle_id=data.bundle_id, bundle_version=data.bundle_version,
                    publisher=publisher, reason=data.reason, running=running, copies_removed=copies_removed,
+                   copies_kept=copies_kept,
                    requested_by=asked_by)
     return {
         "deploy_status": "withdrawn",
@@ -3111,6 +3155,7 @@ def withdraw_bundle(data: WithdrawBundleData, motet: Any = None) -> Dict[str, An
         "reason": data.reason,
         "running": running,
         "copies_removed": copies_removed,
+        "copies_kept": copies_kept,
     }
 
 

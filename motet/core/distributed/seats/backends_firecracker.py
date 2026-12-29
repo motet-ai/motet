@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-22
+Last Modified: 2026-12-28
 
 Description:
     Lifecycle backend for the hibernated Firecracker worker inventory on
@@ -1320,6 +1320,27 @@ class FirecrackerSeatBackend(SeatRegistryHooks):
             logger.error("shelf_push_unrecorded", snapshot_id=snapshot_id, volume_id=volume_id, error=_describe(exc))
             return {"success": False, "error": f"the host took the push and it could not be recorded: {_describe(exc)}"}
         return data
+
+    def pull_ahead(self, snapshot_id: str, *, volume_id: str, record: Any, wait_seconds: float) -> Dict[str, Any]:
+        """Have the host fetch a volume that is about to move to it, and the version saved on it: ``POST /shelf/pull``.
+
+        Refused without a generation of the volume confirmed in the bucket,
+        or when this host's own copy is the newest: there is nothing to
+        fetch. No claim on the volume is made (its start makes it), so an
+        answer that never comes changes nothing.
+        """
+        from motet.core.distributed.seats.shelf_keys import key_for_record
+
+        copy = volume_copy(self._registry(), volume_id, record)
+        if not copy.gen or copy.host == self.registry_host_id:
+            return {"success": False, "note": "nothing_to_pull", "error": f"no copy of volume {volume_id} in the bucket is the newest"}
+        grant = key_for_record(record)
+        if grant is None:
+            return {"success": False, "note": "no_key", "error": f"{record.seat_id} has no shelf key"}
+        body = {"snapshot_id": snapshot_id, "volume_id": volume_id, "alias": f"{record.role}-{volume_id}",
+                "shelf_key": grant.wire(), "volume_seal_gen": copy.gen, "volume_seal_pending": copy.pending}
+        return self._agent_answer("/shelf/pull", body, timeout=float(wait_seconds),
+                                  event="lifecycle_firecracker_pull_ahead_failed", snapshot_id=snapshot_id, volume_id=volume_id)
 
     def seat_log_tail(self, seat_ids: List[str], *, after: float = 0.0, limit: int = 500) -> List[Dict[str, Any]]:
         """The newest tenant log lines of ``seat_ids`` on this host written after ``after`` (oldest first).

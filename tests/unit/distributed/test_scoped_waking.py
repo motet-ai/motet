@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 
 Description:
     The deploy of 2026-11-06 on dev-ovh woke every sleeping tenant twice:
@@ -92,6 +92,50 @@ def test_the_platforms_command_is_the_work_of_the_tenants_its_data_names() -> No
     assert sleep.command_tenants(propagate) == ["globex", "acme"]
     assert sleep.command_tenants(upload) == ["initech"]
     assert sleep.command_tenants(shared) == [] and sleep.command_tenants(SimpleNamespace()) == []
+
+
+def test_a_publish_is_its_publishers_work_and_an_install_is_not() -> None:
+    """A platform admin's publish into globex's registry for acme reads and writes both; an install from globex reads
+    globex's package from the record. Built from the real commands, as a platform worker rebuilds them."""
+    from motet.core.bundles import deploy
+    from motet.core.bundles import deploy_models as models
+
+    def acts_for(command: Any, data: Any) -> list:
+        made = command(task_id="t", conversation_id="", tenant_id="platform", principal_id="p", project_id="default",
+                       data=type(data).model_validate(data.model_dump()))
+        return sleep.command_tenants(made)
+
+    for_acme = models.BundleTargeting(tenant_ids=["acme"])
+    assert acts_for(deploy.deploy_bundle_upload, models.DeployBundleUploadData(
+        zip_b64="eA==", publisher="Globex", targeting=for_acme)) == ["globex", "acme"]
+    # For every tenant, or a check that installs nothing: still the publisher's.
+    assert acts_for(deploy.deploy_bundle_upload, models.DeployBundleUploadData(
+        zip_b64="eA==", publisher="globex", targeting=models.BundleTargeting())) == ["globex"]
+    assert acts_for(deploy.validate_bundle_upload, models.ValidateBundleUploadData(
+        zip_b64="eA==", publisher="globex")) == ["globex"]
+    assert acts_for(deploy.withdraw_bundle, models.WithdrawBundleData(
+        bundle_id="sales", bundle_version="v1", publisher="globex")) == ["globex"]
+    # The step both share: a new version is the publisher's work, one it already holds is only installed.
+    step = dict(bundle_id="sales", bundle_version="v1", bundle_ref="", source_fingerprint="", artifact_b64="",
+                publisher="globex", targeting=for_acme)
+    assert acts_for(deploy.publish_bundle, models.PublishBundleData(**step)) == ["globex", "acme"]
+    assert acts_for(deploy.publish_bundle, models.PublishBundleData(**step, already_published=True)) == ["acme"]
+    # The platform's own registry is always on; an install only names where the version comes from.
+    assert acts_for(deploy.deploy_bundle_upload, models.DeployBundleUploadData(zip_b64="eA==")) == []
+    assert acts_for(deploy.install_bundle, models.InstallBundleData(
+        bundle_id="sales", tenant_ids=["acme"], publisher="globex")) == ["acme"]
+
+
+def test_every_command_that_publishes_into_a_registry_says_so() -> None:
+    """A new deploy command with a ``publisher`` is one or the other on purpose."""
+    from pydantic import BaseModel
+
+    from motet.core.bundles import deploy_models as models
+
+    named = {n: c for n, c in vars(models).items()
+             if isinstance(c, type) and issubclass(c, BaseModel) and "publisher" in c.model_fields}
+    assert {n for n, c in named.items() if not hasattr(c, "works_in_publisher")} == {
+        "InstallBundleData", "RollbackBundleData", "UndeployBundleData"}
 
 
 def test_a_schedules_fire_is_its_tenants_work() -> None:

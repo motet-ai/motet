@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-11-09
+Last Modified: 2026-12-28
 
 Description:
     The deploy API carries each package version's declared reach to the
@@ -16,7 +16,8 @@ Description:
     key. A tools version carries ``runtime`` with ``sdk_version`` and
     ``interface_version`` from the catalog's ``bundle_process``, None
     where publish recorded none; a version without code carries None for
-    all three.
+    all three. A read of another tenant that sleeps is refused with how to
+    wake it, never answered without its installs.
 
 Dependencies:
     - motet.interfaces.api.v1.deploy: list_packages, list_bundles
@@ -120,3 +121,46 @@ async def test_a_listed_installs_catalog_carries_its_runtime_sdk_and_interface(p
     assert tuple(catalogs["sales"][k] for k in PROCESS_KEYS) == ("node26", "0.1.1", 1)
     assert tuple(catalogs["crm"][k] for k in PROCESS_KEYS) == ("python3.14", None, None)
     assert tuple(catalogs["notes"][k] for k in PROCESS_KEYS) == (None, None, None)
+
+
+def _reads(tenant: str) -> Dict[str, Any]:
+    return {
+        "bundles": lambda: deploy_api.list_bundles(None, tenant, None, principal=PLATFORM_ADMIN),
+        "packages": lambda: deploy_api.list_packages(tenant_id=tenant, principal=PLATFORM_ADMIN),
+        "namespaces": lambda: deploy_api.list_namespaces(tenant_id=tenant, principal=PLATFORM_ADMIN),
+        "status": lambda: deploy_api.get_deploy_status("sales", job_id=None, tenant_id=tenant, principal=PLATFORM_ADMIN),
+        "history": lambda: deploy_api.get_bundle_history("sales", tenant_id=tenant, principal=PLATFORM_ADMIN),
+    }
+
+
+@pytest.mark.parametrize("read", ["bundles", "packages", "namespaces", "status", "history"])
+@pytest.mark.parametrize("known_asleep", [True, False])
+async def test_a_read_of_a_sleeping_tenant_says_how_to_wake_it(
+        published: MemoryRedis, monkeypatch: pytest.MonkeyPatch, read: str, known_asleep: bool) -> None:
+    """In the asleep set, or answered ASLEEP because it fell asleep since: never a 500, a 404 or a shorter list."""
+    from fastapi import HTTPException
+
+    from motet.core.distributed import tenant_valkey_sleep as sleep
+
+    if known_asleep:
+        monkeypatch.setattr(sleep, "asleep_tenants", lambda: frozenset({"acme"}))
+    else:
+        def asleep(*args: Any, **kwargs: Any) -> Any:
+            raise ConnectionError("ASLEEP tenant 'acme''s Valkey is going to sleep")
+
+        for name in ("get", "smembers", "zrange", "hgetall"):
+            monkeypatch.setattr(published, name, asleep)
+    with pytest.raises(HTTPException) as refused:
+        await _reads("acme")[read]()
+    assert refused.value.status_code == 409
+    assert "motet seats ensure acme" in str(refused.value.detail)
+
+
+@pytest.mark.parametrize("read", ["bundles", "packages", "namespaces", "status", "history"])
+async def test_a_tenants_own_read_wakes_it_and_is_not_refused(
+        published: MemoryRedis, monkeypatch: pytest.MonkeyPatch, read: str) -> None:
+    from motet.core.distributed import tenant_valkey_sleep as sleep
+
+    monkeypatch.setattr(sleep, "asleep_tenants", lambda: frozenset({"acme"}))
+    with sleep.waking("acme"):
+        assert (await _reads("acme")[read]()).status_code == 200

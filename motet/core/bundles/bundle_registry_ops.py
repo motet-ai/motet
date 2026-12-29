@@ -5,7 +5,7 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-21
+Last Modified: 2026-12-28
 
 Description:
     What the deploy commands do to the bundle registries, one per owner (a
@@ -439,12 +439,15 @@ def _set_install_status(redis_client: Any, bundle_id: str, owners: List[str], st
 
 
 def _get_registry_entry(
-    redis_client: Any, bundle_id: str, tenant_id: Optional[str] = None
+    redis_client: Any, bundle_id: str, tenant_id: Optional[str] = None, *, own: bool = False
 ) -> Optional[Dict[str, Any]]:
-    """The install of ``bundle_id`` as ``tenant_id``, or this process, sees it (``registry_views.entry``)."""
+    """The install of ``bundle_id`` as ``tenant_id``, or this process, sees it (``registry_views.entry``).
+
+    ``own`` raises an ``ASLEEP`` answer while ``tenant_id``'s Valkey sleeps, instead of None.
+    """
     from motet.core.bundles import registry_views
 
-    return registry_views.entry_for(redis_client, bundle_id, tenant_id)
+    return registry_views.entry_for(redis_client, bundle_id, tenant_id, own=own)
 
 
 def _validate_namespace_ownership(
@@ -485,12 +488,13 @@ def _get_bundle_history(
     return registry_views.history(redis_client, bundle_id, tenant_id)
 
 
-def _list_all_bundles(redis_client: Any, tenant_id: Optional[str] = None) -> List[Dict[str, Any]]:
+def _list_all_bundles(redis_client: Any, tenant_id: Optional[str] = None, *, own: bool = False) -> List[Dict[str, Any]]:
     """The installs ``tenant_id``, or this process, sees, one entry per bundle.
 
     A seat reads its own tenant's registry; a process that serves every
-    tenant reads them all.
+    tenant reads them all. ``own`` raises an ``ASLEEP`` answer while
+    ``tenant_id``'s Valkey sleeps, instead of leaving its installs out.
     """
     from motet.core.bundles import registry_views
 
-    return registry_views.entries(redis_client, tenant_id)
+    return registry_views.entries(redis_client, tenant_id, own=own)

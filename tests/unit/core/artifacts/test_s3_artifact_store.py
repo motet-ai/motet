@@ -5,14 +5,14 @@ Copyright (c) 2024-2026 Motet Contributors
 Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
 
 Author: Matt Chisholm <matt@motet.dev>
-Last Modified: 2026-12-18
+Last Modified: 2026-12-28
 
 Description:
     Unit tests for the S3-compatible artifact store backend. These tests verify
     encrypted payload round-tripping, Redis-backed metadata indexes, portal
     Redis wrapping, envelope-only run_blocking_io, backend factory
     selection, the rebuild of a tenant's listing from its S3 sidecars, and
-    chunk removal on delete, without requiring a live S3 or SeaweedFS
+    chunk removal on delete, payload reads while the owner's Valkey sleeps, without requiring a live S3 or SeaweedFS
     service.
 
 Dependencies:
@@ -29,6 +29,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import time
 from typing import Any, Dict
 
 import pytest
@@ -187,6 +188,51 @@ def test_s3_store_roundtrips_encrypted_bytes_payload() -> None:
     assert redis.hashes[f"tenant-a:meta:art:{artifact_id}"]["tenant_id"] == "tenant-a"
     assert redis.ttls == {}
     assert store.get(artifact_id, tenant_id="tenant-a", principal_id="principal-1", project_id="default") == payload
+
+
+class SleepingRedis:
+    """A tenant's Valkey that sleeps: every command is answered ``ASLEEP``."""
+
+    def __getattr__(self, name: str) -> Any:
+        def _asleep(*args: Any, **kwargs: Any) -> Any:
+            raise ConnectionError("ASLEEP tenant 'tenant-a''s Valkey is asleep")
+
+        return _asleep
+
+
+@pytest.mark.parametrize("kind, content_type", [("tool_artifact", "application/gzip"), ("upload", "video/mp4")])
+def test_a_payload_is_read_while_its_owners_valkey_sleeps(kind: str, content_type: str) -> None:
+    """Sealed and raw payloads alike; an expired one, another person's and an absent one stay unread."""
+    s3 = FakeS3Client()
+    awake = _make_store(FakeRedis(), s3)
+    owner = {"tenant_id": "tenant-a", "principal_id": "service:tenant-a"}
+    kept = awake.put(payload=b"package", content_type=content_type, kind=kind, **owner)
+    expired = awake.put(payload=b"old", content_type=content_type, kind=kind, ttl_seconds=60, **owner)
+    asleep = _make_store(SleepingRedis(), s3)
+    assert asleep.get(kept, **owner) == b"package"
+    assert asleep.get_range(kept, 0, 3, **owner) == b"pack"
+    assert asleep.get(kept, tenant_id="tenant-a", principal_id="someone-else") is None
+    assert asleep.get("absent", **owner) is None
+    with patch("motet.core.artifacts.s3_artifact_store.time.time", return_value=time.time() + 120):
+        assert asleep.get(expired, **owner) is None
+    # Changing it needs its Valkey: nothing is removed from S3 alone.
+    assert asleep.delete(kept, **owner) is False
+    assert awake.get(kept, **owner) == b"package"
+
+
+def test_a_payload_read_still_raises_when_valkey_is_down() -> None:
+    class Down(SleepingRedis):
+        def __getattr__(self, name: str) -> Any:
+            def _down(*args: Any, **kwargs: Any) -> Any:
+                raise ConnectionError("Connection refused")
+
+            return _down
+
+    s3 = FakeS3Client()
+    artifact_id = _make_store(FakeRedis(), s3).put(payload=b"x", content_type="text/plain", tenant_id="tenant-a",
+                                                   principal_id="p")
+    with pytest.raises(ConnectionError, match="refused"):
+        _make_store(Down(), s3).get(artifact_id, tenant_id="tenant-a", principal_id="p")
 
 
 def test_s3_store_applies_explicit_ttl_to_redis_metadata() -> None:

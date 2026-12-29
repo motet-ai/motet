@@ -406,3 +406,54 @@ export function workspaceLine(workspace: Pick<WorkspaceReach, "size_class" | "te
   const size = workspace.size_class.charAt(0).toUpperCase() + workspace.size_class.slice(1);
   return `${size}: ${workspace.text}. Counts in your seat budget while it runs.`;
 }
+
+/**
+ * Who a publish installs for: the organization in scope, or every one ("*") when a platform admin has
+ * all of them in scope. Undefined for an organization's own admin, whose publish is always for its own.
+ */
+export function publishTargeting(tenantId: string | null, platformAdmin: boolean): { tenant_ids: string[] } | undefined {
+  if (tenantId) return { tenant_ids: [tenantId] };
+  return platformAdmin ? { tenant_ids: ["*"] } : undefined;
+}
+
+/** The words a publish button ends with, for the same choice as ``publishTargeting``. */
+export function publishFor(tenantId: string | null, platformAdmin: boolean): string {
+  if (tenantId) return ` for ${tenantId}`;
+  return platformAdmin ? " for every organization" : "";
+}
+
+/** What the list of every organization's bundles says of one install. */
+export interface ListedInstall {
+  bundle_id: string;
+  /** Whose install it is; only in the list over every organization. */
+  tenant_id?: string;
+  publisher?: string;
+  shared?: boolean;
+}
+
+/** Whose an install in that list is; the platform's shared install is every organization's. */
+export function installedIn(row: ListedInstall): string {
+  return row.shared && row.tenant_id === "platform" ? "Every organization" : row.tenant_id ?? "";
+}
+
+/**
+ * Whose install Undeploy removes, and the question it asks first: the organization in scope; with every
+ * one in scope, the row's own. Only the platform's shared install goes from every organization (a null
+ * ``tenantId``), and only from those that run the same publisher's package. Null for a row that does not say
+ * whose it is: there is nothing to undeploy it from.
+ */
+export function undeployOf(row: ListedInstall, scopeTenant: string | null, platformAdmin: boolean):
+  { tenantId: string | null; publisher: string; question: string } | null {
+  if (!platformAdmin) {
+    return { tenantId: scopeTenant, publisher: "",
+      question: `Remove bundle "${row.bundle_id}" from your organization? Other organizations keep theirs.` };
+  }
+  if (!scopeTenant && row.shared && row.tenant_id === "platform") {
+    return { tenantId: null, publisher: row.publisher ?? "",
+      question: `Remove bundle "${row.bundle_id}" from every organization?` };
+  }
+  const tenantId = scopeTenant ?? row.tenant_id;
+  if (!tenantId) return null;
+  return { tenantId, publisher: "",
+    question: `Remove bundle "${row.bundle_id}" from ${tenantId}? Other organizations keep theirs.` };
+}

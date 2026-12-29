@@ -5,7 +5,7 @@
  * Licensed under the Functional Source License, Version 1.1, or a commercial license. See LICENSE.
  *
  * Author: Matt Chisholm <matt@motet.dev>
- * Last Modified: 2026-11-23
+ * Last Modified: 2026-12-28
  *
  * Description:
  *     "What it reaches" in labeled lines: people's accounts (each service
@@ -25,7 +25,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   bundleTypeColor, credentialLine, entryScopesLines, entryTitle, dependenciesToInstall, dependentsOf, levelPill,
-  networkLine, peopleAccounts, publishedWith, mcpInstanceCommitment, namespaceTableRows, publisherName, publisherSource,
+  networkLine, peopleAccounts, publishedWith, publishFor, publishTargeting, installedIn, undeployOf, mcpInstanceCommitment, namespaceTableRows, publisherName, publisherSource,
   runtimeDetail, seatsCommitment, workspaceLine,
 } from "./bundleRules";
 
@@ -253,4 +253,30 @@ test("What it reaches says the network as hosts or in words, and a workspace's s
   assert.equal(workspaceLine({ size_class: "medium", text: "1 GiB memory, 2 vCPUs, 5 GiB disk" }),
     "Medium: 1 GiB memory, 2 vCPUs, 5 GiB disk. Counts in your seat budget while it runs.");
   assert.equal(workspaceLine(null), "");
+});
+
+test("a publish is for the organization in scope, and for every one only when a platform admin has them all in scope", () => {
+  assert.deepEqual(publishTargeting("acme", true), { tenant_ids: ["acme"] });
+  assert.deepEqual(publishTargeting(null, true), { tenant_ids: ["*"] });
+  assert.equal(publishTargeting(null, false), undefined);
+  assert.equal(publishFor("acme", false), " for acme");
+  assert.equal(publishFor(null, true), " for every organization");
+  assert.equal(publishFor(null, false), "");
+});
+
+test("Undeploy acts on the organization in scope, or on the row's own when every one is in scope", () => {
+  const acme = { bundle_id: "weather", tenant_id: "acme", publisher: "platform", shared: false };
+  const shared = { bundle_id: "weather", tenant_id: "platform", publisher: "platform", shared: true };
+  assert.deepEqual([installedIn(acme), installedIn(shared), installedIn({ ...shared, shared: false })],
+    ["acme", "Every organization", "platform"]);
+  assert.deepEqual(undeployOf(acme, null, true), { tenantId: "acme", publisher: "",
+    question: 'Remove bundle "weather" from acme? Other organizations keep theirs.' });
+  // An organization's copy of a shared install is that organization's row.
+  assert.equal(undeployOf({ ...acme, shared: true }, null, true)?.tenantId, "acme");
+  assert.deepEqual(undeployOf(shared, null, true), { tenantId: null, publisher: "platform",
+    question: 'Remove bundle "weather" from every organization?' });
+  assert.equal(undeployOf({ bundle_id: "weather", shared: true }, "acme", true)?.tenantId, "acme");
+  assert.match(undeployOf({ bundle_id: "weather" }, null, false)?.question ?? "", /from your organization/);
+  // Never a silent "every organization" for a row that does not say whose it is.
+  assert.equal(undeployOf({ bundle_id: "weather" }, null, true), null);
 });

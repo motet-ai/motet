@@ -61,7 +61,9 @@ Notes:
       stack stops and says so.
     - ``local up`` publishes the catalog file's MCP servers as mcp bundles
       in the platform container (``motet.core.bundles.operator_mcp``), the
-      test servers for ``acme``, as a deploy's ``finish-deploy`` does.
+      test servers for ``acme``, as a deploy's ``finish-deploy`` does. It
+      first builds the images of those servers this engine lacks, from their
+      Dockerfiles in this tree (``_build_operator_mcp_images``).
     - ``local up`` pulls Motet-bearing images from MOTET_IMAGE_REGISTRY when the
       tag is not local. ``--build`` rebuilds those images from this tree.
     - The stack's ports are published on 127.0.0.1 unless
@@ -114,10 +116,12 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import tempfile
 import time
 from typing import Callable, List, Optional, Sequence
 
 import click
+import yaml
 
 from motet_sdk._version import get_version
 
@@ -1014,7 +1018,7 @@ def up_cmd(
     _create_seat_templates(build=build)
     if build:
         _record_image_inputs(root)
-    _publish_operator_mcp_servers()
+    _publish_operator_mcp_servers(_build_operator_mcp_images(root))
     if compose_in_lima():
         print_lima_compose_notes()
     if warm:
@@ -1025,12 +1029,61 @@ def up_cmd(
 LOCAL_MCP_TEST_TENANTS = "acme"
 
 
-def _publish_operator_mcp_servers() -> None:
+def _operator_mcp_images(root: Path) -> List[tuple[str, str, str]]:
+    """``(server id, image, Dockerfile)`` of each catalog server built from a Dockerfile; "" when this tree lacks it."""
+    catalog = root / "config" / "operator_mcp_servers.yaml"
+    if not catalog.is_file():
+        return []
+    out = []
+    for entry in (yaml.safe_load(catalog.read_text(encoding="utf-8")) or {}).get("services") or []:
+        recipe = entry.get("x-build") or {}
+        dockerfile = str(recipe.get("dockerfile") or "")
+        if dockerfile and entry.get("exec_image"):
+            out.append((str(entry["service_id"]), str(entry["exec_image"]),
+                        dockerfile if (root / dockerfile).is_file() else ""))
+    return out
+
+
+def _build_operator_mcp_images(root: Path) -> dict[str, str]:
+    """Build the catalog servers' images this engine lacks, together; ``{server id: why it has none}``.
+
+    A server whose Dockerfile is not in this tree is left out: its publish
+    would only be refused. A build that fails is reported and the rest go on.
+    """
+    missing: dict[str, str] = {}
+    builds = []
+    tree = str(Path(lima_compose_file()).parent) if compose_in_lima() else str(root)
+    for server_id, image, dockerfile in _operator_mcp_images(root):
+        have = subprocess.run(_docker_command(["image", "inspect", "--format", "{{.Id}}", image]),
+                              capture_output=True, text=True, check=False)
+        if have.returncode == 0:
+            continue
+        if not dockerfile:
+            missing[server_id] = "its image is built from source this copy of Motet does not include"
+            continue
+        builds.append((server_id, _docker_command(["build", "-q", "-t", image, "-f", f"{tree}/{dockerfile}", tree])))
+    if not builds:
+        return missing
+    click.echo(f"Building the sample MCP servers' images ({', '.join(b[0] for b in builds)}): "
+               "the first time only, and it can take a few minutes...")
+    running = []
+    for server_id, cmd in builds:
+        # A file, not a pipe: a build that says a lot never waits for a reader.
+        said = tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace")
+        running.append((server_id, subprocess.Popen(cmd, stdout=said, stderr=subprocess.STDOUT), said))
+    for server_id, proc, said in running:
+        with said:
+            if proc.wait() != 0:
+                said.seek(0)
+                missing[server_id] = f"its image did not build: {said.read().strip()[-400:]}"
+    return missing
+
+
+def _publish_operator_mcp_servers(no_image: Optional[dict[str, str]] = None) -> None:
     """Publish the catalog file's MCP servers as mcp bundles in the platform container, as a deploy does.
 
-    Best effort: a server whose image this engine lacks (build it with its
-    catalog entry's ``docker build`` line) is reported and the rest are
-    published; the stack is up either way.
+    Best effort: a server without an image (``no_image`` says why) is
+    reported and the rest are published; the stack is up either way.
     """
     cmd = _compose_command(["exec", "-T", "platform", "python", "-m", "motet.core.bundles.operator_mcp",
                             "--test-tenants", LOCAL_MCP_TEST_TENANTS])
@@ -1043,7 +1096,8 @@ def _publish_operator_mcp_servers() -> None:
                    f"{(proc.stderr or proc.stdout or '').strip()[-400:]}")
         return
     for server_id, outcome in sorted(json.loads(report).items()):
-        click.echo(f"  {server_id}: {outcome.get('status') or 'not published: ' + str(outcome.get('error'))}")
+        why = (no_image or {}).get(server_id) or outcome.get("error")
+        click.echo(f"  {server_id}: {outcome.get('status') or 'not published: ' + str(why)}")
 
 
 @local_group.command("down")

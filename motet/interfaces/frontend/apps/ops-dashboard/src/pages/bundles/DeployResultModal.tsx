@@ -127,6 +127,16 @@ export function DeployResultModal({ outcomes, onClose }: DeployResultModalProps)
                     <Descriptions.Item label={`Unused copies removed (${r.copies_removed?.length ?? 0})`}>
                       {workerTags(r.copies_removed, "default", "none")}
                     </Descriptions.Item>
+                    {r.copies_kept?.length ? (
+                      <Descriptions.Item label={`Unused copies kept (${r.copies_kept.length})`}>
+                        {workerTags(r.copies_kept, "orange", "none")}
+                        <div>
+                          <Text type="secondary" style={{ fontSize: 12 }}>
+                            Their data store did not wake. The version still cannot be installed.
+                          </Text>
+                        </div>
+                      </Descriptions.Item>
+                    ) : null}
                   </>
                 )}
                 {r.note ? (
